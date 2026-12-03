@@ -20,13 +20,13 @@ export const deployKubernetesCluster = (
     const cluster = Kubernetes.KubeConfig();
     const clusterKey = yield* Alchemy.Random("ClusterKey", { bytes: 32 });
     const namespaceName = yield* Config.String("K8S_NAMESPACE").pipe(
-      Config.withDefault("duragob"),
+      Config.withDefault("nomadic"),
     );
     const imageRef = yield* Config.String("WORKERD_IMAGE").pipe(
-      Config.withDefault("ghcr.io/msichterman/durable-agnostic-object:latest"),
+      Config.withDefault("ghcr.io/msichterman/nomadic:latest"),
     );
     const bucketUrl = yield* Config.String("WORKERD_CLUSTER_BUCKET").pipe(
-      Config.withDefault(`s3://duragob-cluster/${cfg.bucketPrefix}`),
+      Config.withDefault(`s3://nomadic-cluster/${cfg.bucketPrefix}`),
     );
     const awsEndpointUrl = yield* Config.String("AWS_ENDPOINT_URL").pipe(
       Config.withDefault(""),
@@ -77,7 +77,7 @@ export const deployKubernetesCluster = (
         apiVersion: "apps/v1",
         kind: "Deployment",
         metadata: {
-          name: "duragob-workerd",
+          name: "nomadic-workerd",
           namespace: namespaceName,
         },
         spec: {
@@ -87,9 +87,9 @@ export const deployKubernetesCluster = (
             type: "RollingUpdate",
             rollingUpdate: { maxSurge: 1, maxUnavailable: 0 },
           },
-          selector: { matchLabels: { app: "duragob-workerd" } },
+          selector: { matchLabels: { app: "nomadic-workerd" } },
           template: {
-            metadata: { labels: { app: "duragob-workerd" } },
+            metadata: { labels: { app: "nomadic-workerd" } },
             spec: {
               terminationGracePeriodSeconds: 40,
               securityContext: {
@@ -145,11 +145,11 @@ export const deployKubernetesCluster = (
         apiVersion: "v1",
         kind: "Service",
         metadata: {
-          name: "duragob-workerd",
+          name: "nomadic-workerd",
           namespace: namespaceName,
         },
         spec: {
-          selector: { app: "duragob-workerd" },
+          selector: { app: "nomadic-workerd" },
           ports: [{ name: "http", port: 80, targetPort: 8787 }],
         },
       },
@@ -161,16 +161,16 @@ export const deployKubernetesCluster = (
         apiVersion: "networking.k8s.io/v1",
         kind: "NetworkPolicy",
         metadata: {
-          name: "duragob-cluster-port",
+          name: "nomadic-cluster-port",
           namespace: namespaceName,
         },
         spec: {
-          podSelector: { matchLabels: { app: "duragob-workerd" } },
+          podSelector: { matchLabels: { app: "nomadic-workerd" } },
           policyTypes: ["Ingress"],
           ingress: [
             { ports: [{ port: 8787 }] },
             {
-              from: [{ podSelector: { matchLabels: { app: "duragob-workerd" } } }],
+              from: [{ podSelector: { matchLabels: { app: "nomadic-workerd" } } }],
               ports: [{ port: 7000 }],
             },
           ],

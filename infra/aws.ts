@@ -20,7 +20,7 @@ export const deployAwsClusterFoundation = (
     const cfg = { ...defaultClusterConfig, ...config };
 
     const clusterKey = yield* Alchemy.Random("ClusterKey", { bytes: 32 });
-    const stateBucket = yield* AWS.S3.Bucket("duragob-do-state", {
+    const stateBucket = yield* AWS.S3.Bucket("nomadic-do-state", {
       forceDestroy: true,
     });
 

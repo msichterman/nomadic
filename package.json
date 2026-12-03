@@ -1,6 +1,6 @@
 {
-  "name": "durable-agnostic-object",
-  "description": "Duragob — Cloud-agnostic distributed Durable Objects powered by workerd + Alchemy",
+  "name": "nomadic",
+  "description": "Nomadic — Cloud-agnostic, laptop-to-cloud teleporting Durable Objects powered by workerd + Alchemy",
   "type": "module",
   "private": true,
   "scripts": {
@@ -10,7 +10,6 @@
     "deploy:k8s": "TARGET=kubernetes alchemy deploy",
     "deploy:aws": "TARGET=aws alchemy deploy",
     "deploy:cf": "TARGET=cloudflare alchemy deploy",
-    "deploy:neon": "TARGET=neon alchemy deploy",
     "relay": "bun run relay/connect-relay.ts",
     "destroy": "alchemy destroy",
     "verify": "bun run scripts/verify-cluster.ts",
@@ -33,7 +32,6 @@
     "@alchemy.run/cloudflare": "^2.0.0-beta.88",
     "@alchemy.run/docker": "^2.0.0-beta.88",
     "@alchemy.run/kubernetes": "^2.0.0-beta.88",
-    "@alchemy.run/neon": "^2.0.0-beta.88",
     "@effect/platform-bun": "^4.2.0",
     "@effect/platform-node": "^4.2.0",
     "alchemy": "^2.0.0-beta.88",

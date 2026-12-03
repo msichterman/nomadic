@@ -40,7 +40,7 @@ interface TeleportState {
 }
 
 async function main() {
-  console.log("=== Duragob 'Close Your Laptop' Teleport + Phone Verification ===\n");
+  console.log("=== Nomadic 'Close Your Laptop' Teleport + Phone Verification ===\n");
   await waitForReady();
 
   const sessionId = `teleport-${Date.now()}`;
@@ -51,7 +51,7 @@ async function main() {
     await fetch(`${LAPTOP.http}/api/teleport/${sessionId}/start`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-compute-tier": "laptop" },
-      body: JSON.stringify({ goal: "Ship Duragob v2 release" }),
+      body: JSON.stringify({ goal: "Ship Nomadic v2 release" }),
     })
   ).json()) as TeleportState;
 

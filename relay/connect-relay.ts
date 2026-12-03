@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * T3-Code-Connect-style front-door relay for Duragob.
+ * T3-Code-Connect-style front-door relay for Nomadic.
  *
  * Exposes one permanent local/public entry point (default http://localhost:8780):
  *  - Automatically routes to the LAPTOP workerd node (workerd-1, :8781) while
@@ -97,6 +97,6 @@ const server = Bun.serve({
   },
 });
 
-console.log(`Duragob Connect Relay listening on http://localhost:${server.port}`);
+console.log(`Nomadic Connect Relay listening on http://localhost:${server.port}`);
 console.log(`  Primary (laptop): ${LAPTOP.http}`);
 console.log(`  Standby (cloud):  ${CLOUD_NODES.map((n) => n.http).join(", ")}`);

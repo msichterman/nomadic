@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import { defaultClusterConfig, type WorkerdClusterConfig } from "./types.ts";
 
 /**
- * Cloudflare target for Duragob:
+ * Cloudflare target for Nomadic:
  *
  * Provisions an R2 bucket with full conditional-write support (`If-None-Match`
  * and `If-Match`) that can back a self-hosted workerd cluster on ANY compute
@@ -19,7 +19,7 @@ export const deployCloudflareBacking = (
     const cfg = { ...defaultClusterConfig, ...config };
 
     const clusterKey = yield* Alchemy.Random("ClusterKey", { bytes: 32 });
-    const r2Bucket = yield* Cloudflare.R2.Bucket("duragob-do-state");
+    const r2Bucket = yield* Cloudflare.R2.Bucket("nomadic-do-state");
 
     return {
       target: "cloudflare" as const,

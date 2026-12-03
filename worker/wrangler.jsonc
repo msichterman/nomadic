@@ -1,5 +1,5 @@
 {
-  "name": "duragob",
+  "name": "nomadic",
   "main": "dist/worker.js",
   "compatibility_date": "2026-01-01",
   "no_bundle": true,

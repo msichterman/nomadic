@@ -50,7 +50,7 @@ async function waitForReady(timeoutMs = 45_000) {
 }
 
 async function main() {
-  console.log("=== Duragob Cluster Verification ===\n");
+  console.log("=== Nomadic Cluster Verification ===\n");
   await waitForReady();
 
   // 1. Identify each node's processId

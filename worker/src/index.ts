@@ -465,7 +465,7 @@ const MISSION_STEPS = [
     index: 0,
     name: "Plan & Gather Context",
     laptopTools: "local-fs + local-git + local-ollama",
-    cloudTools: "github-api + neon-pg + cloud-llm",
+    cloudTools: "github-api + cloud-model (Gemini Neon)",
   },
   {
     index: 1,
@@ -481,9 +481,9 @@ const MISSION_STEPS = [
   },
   {
     index: 3,
-    name: "Execute Approved Action & Archive to Neon",
-    laptopTools: "local-commit + neon-sync",
-    cloudTools: "cloud-deploy + neon-sync + phone-receipt",
+    name: "Execute Approved Action & Send Receipt",
+    laptopTools: "local-commit + r2-sync",
+    cloudTools: "cloud-deploy + phone-receipt",
   },
 ] as const;
 
@@ -590,7 +590,7 @@ export class TeleportAgentDO {
           "Neon-Connection-String": this.env.NEON_CONNECTION_STRING,
         },
         body: JSON.stringify({
-          query: `INSERT INTO duragob_agent_log (object_id, event_type, leader_node, payload_json, created_at) VALUES ($1, $2, $3, $4, NOW())`,
+          query: `INSERT INTO nomadic_agent_log (object_id, event_type, leader_node, payload_json, created_at) VALUES ($1, $2, $3, $4, NOW())`,
           params: [this.state.id.toString(), eventType, getProcessId(), JSON.stringify(payload)],
         }),
       });
@@ -636,9 +636,9 @@ export class TeleportAgentDO {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          from: this.env.EMAIL_FROM ?? "duragob@example.com",
+          from: this.env.EMAIL_FROM ?? "nomadic@example.com",
           to: [recipient || this.env.EMAIL_TO || "user@example.com"],
-          subject: "[Duragob Agent] Action needed while laptop is away",
+          subject: "[Nomadic Agent] Action needed while laptop is away",
           text: body,
         }),
       }).catch(() => null);
@@ -647,7 +647,7 @@ export class TeleportAgentDO {
       const r = await fetch(this.env.CHAT_WEBHOOK_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: body, channel: "duragob", recipient }),
+        body: JSON.stringify({ text: body, channel: "nomadic", recipient }),
       }).catch(() => null);
       deliveryStatus = r?.ok ? "sent-webhook" : `webhook-err-${r?.status ?? "net"}`;
     }
@@ -756,7 +756,7 @@ export class TeleportAgentDO {
       await this.dispatchPhoneMessage(
         "sms",
         this.env?.PHONE_TO ?? "+15550199",
-        `[Duragob on ${tier.toUpperCase()}] Mission "${m.goal}" is ready for sign-off. Reply APPROVE or REJECT.`,
+        `[Nomadic on ${tier.toUpperCase()}] Mission "${m.goal}" is ready for sign-off. Reply APPROVE or REJECT.`,
       );
       await this.syncToNeon("approval_requested", { goal: m.goal, tier, step: stepDef.name });
       this.broadcast({ type: "state", state: this.getSnapshot(tier) });
@@ -792,7 +792,7 @@ export class TeleportAgentDO {
       await this.dispatchPhoneMessage(
         "email",
         this.env?.EMAIL_TO ?? "you@example.com",
-        `[Duragob Complete] Mission "${m.goal}" finished on ${tier.toUpperCase()} (${getProcessId()}). All checkpoints archived.`,
+        `[Nomadic Complete] Mission "${m.goal}" finished on ${tier.toUpperCase()} (${getProcessId()}). All checkpoints archived.`,
       );
     } else {
       // Schedule next durable step via alarm — survives laptop close + cloud failover!
@@ -1035,7 +1035,7 @@ const DASHBOARD_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Duragob — Local ↔ Cloud Teleporting AI Agent</title>
+  <title>Nomadic — Local ↔ Cloud Teleporting AI Agent</title>
   <style>
     :root { color-scheme: dark; --bg:#0b0f17; --card:#131a26; --border:#263042; --fg:#e6edf3; --muted:#8b9bb4; --accent:#58a6ff; --green:#3fb950; --amber:#d29922; --purple:#a371f7; }
     * { box-sizing: border-box; }
@@ -1074,8 +1074,8 @@ const DASHBOARD_HTML = `<!doctype html>
 <body>
   <header>
     <div>
-      <h1>Duragob — Local ↔ Cloud Teleporting AI Agent</h1>
-      <p class="sub">Auto local compute until you close your laptop → seamless cloud takeover via shared S3/R2 + Neon + Phone Messaging</p>
+      <h1>Nomadic — Local ↔ Cloud Teleporting AI Agent</h1>
+      <p class="sub">Auto local compute until you close your laptop → seamless cloud takeover via shared S3/R2 + Phone Messaging</p>
     </div>
     <div style="display:flex;gap:8px;align-items:center;">
       <span class="pill" id="tierPill">connecting...</span>

@@ -1,4 +1,4 @@
-export type CloudTarget = "docker" | "kubernetes" | "aws" | "cloudflare" | "neon";
+export type CloudTarget = "docker" | "kubernetes" | "aws" | "cloudflare";
 
 export interface WorkerdClusterConfig {
   /** Number of workerd cluster nodes to run. Default: 3 */
@@ -11,6 +11,6 @@ export interface WorkerdClusterConfig {
 
 export const defaultClusterConfig: WorkerdClusterConfig = {
   nodeCount: 3,
-  bucketPrefix: "duragob",
+  bucketPrefix: "nomadic",
   workerDir: "./worker",
 };

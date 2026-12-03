@@ -28,7 +28,7 @@ export const deployDockerCluster = (
 
     // Private network with fixed subnet so each workerd node has a deterministic
     // RFC1918 IP for `--cluster-advertise`.
-    const network = yield* Docker.Network("duragob-net", {
+    const network = yield* Docker.Network("nomadic-net", {
       ipam: {
         config: [{ subnet: "10.77.0.0/24", gateway: "10.77.0.1" }],
       },
@@ -79,8 +79,8 @@ export const deployDockerCluster = (
     });
 
     // Build the cloud-agnostic workerd image containing wrangler.jsonc + dist/worker.js.
-    const workerImage = yield* Docker.Image("duragob-worker", {
-      name: "duragob-worker",
+    const workerImage = yield* Docker.Image("nomadic-worker", {
+      name: "nomadic-worker",
       tag: "latest",
       build: {
         context: cfg.workerDir,
@@ -122,8 +122,8 @@ export const deployDockerCluster = (
           WORKERD_CLUSTER_STOP_TIMEOUT_MS: "5000",
           NODE_ROLE: i === 1 ? "laptop" : "cloud",
           // Reference rustfs + bucketInit so Alchemy creates them first.
-          DURAGOB_STORAGE_CONTAINER: rustfs.name,
-          DURAGOB_BUCKET_INIT: bucketInit.name,
+          NOMADIC_STORAGE_CONTAINER: rustfs.name,
+          NOMADIC_BUCKET_INIT: bucketInit.name,
         },
         networks: [
           {
