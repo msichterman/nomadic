@@ -1,4 +1,4 @@
-export type CloudTarget = "docker" | "kubernetes" | "aws" | "cloudflare";
+export type CloudTarget = "docker" | "kubernetes" | "aws" | "cloudflare" | "neon";
 
 export interface WorkerdClusterConfig {
   /** Number of workerd cluster nodes to run. Default: 3 */

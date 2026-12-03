@@ -6,6 +6,7 @@
   "exports": {
     "CounterDO": { "type": "durable-object", "storage": "sqlite" },
     "AgentSessionDO": { "type": "durable-object", "storage": "sqlite" },
-    "LockDO": { "type": "durable-object", "storage": "sqlite" }
+    "LockDO": { "type": "durable-object", "storage": "sqlite" },
+    "TeleportAgentDO": { "type": "durable-object", "storage": "sqlite" }
   }
 }

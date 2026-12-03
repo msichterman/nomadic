@@ -1,5 +1,5 @@
 // Cloud-agnostic Durable Objects Worker for workerd clusters & Cloudflare Workers.
-// Runs identically on local Docker, Kubernetes (EKS/GKE/k3s), AWS, Fly, Hetzner, or Cloudflare.
+// Runs identically on local Docker (Laptop + Cloud Standby), Kubernetes, AWS, Neon, or Cloudflare.
 
 let _processId: string | null = null;
 let _processStartedAt: string | null = null;
@@ -19,6 +19,19 @@ function getProcessStartedAt(): string {
 
 interface Env {
   CLOUD_TARGET?: string;
+  NODE_ROLE?: string; // "laptop" | "cloud"
+  // Optional Neon Postgres HTTP SQL mirror
+  NEON_HTTP_SQL_URL?: string;
+  NEON_CONNECTION_STRING?: string;
+  // Optional outbound phone/chat channels
+  TWILIO_ACCOUNT_SID?: string;
+  TWILIO_AUTH_TOKEN?: string;
+  TWILIO_FROM?: string;
+  PHONE_TO?: string;
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
+  EMAIL_TO?: string;
+  CHAT_WEBHOOK_URL?: string;
 }
 
 interface SqlStorage {
@@ -39,6 +52,8 @@ interface DurableObjectStorage {
 interface DurableObjectState {
   id: { toString(): string };
   storage: DurableObjectStorage;
+  acceptWebSocket(ws: WebSocket, tags?: string[]): void;
+  getWebSockets(tag?: string): WebSocket[];
 }
 
 interface DurableObjectNamespace {
@@ -51,7 +66,13 @@ interface ExecutionContext {
     CounterDO: DurableObjectNamespace;
     AgentSessionDO: DurableObjectNamespace;
     LockDO: DurableObjectNamespace;
+    TeleportAgentDO: DurableObjectNamespace;
   };
+}
+
+declare class WebSocketPair {
+  0: WebSocket;
+  1: WebSocket;
 }
 
 // ---------------------------------------------------------------------------
@@ -436,11 +457,572 @@ export class LockDO {
 }
 
 // ---------------------------------------------------------------------------
-// Router & Interactive Dashboard
+// 4. TeleportAgentDO — "Close Your Laptop" Local ↔ Cloud Teleporting AI Agent
+//    with Realtime WebSockets, Durable Steps, Neon Sync & Phone Messaging
 // ---------------------------------------------------------------------------
-function forwardWithEntryNode(request: Request): Request {
+const MISSION_STEPS = [
+  {
+    index: 0,
+    name: "Plan & Gather Context",
+    laptopTools: "local-fs + local-git + local-ollama",
+    cloudTools: "github-api + neon-pg + cloud-llm",
+  },
+  {
+    index: 1,
+    name: "Run Analysis & Draft Action",
+    laptopTools: "local-tests + local-ollama",
+    cloudTools: "cloud-sandbox + frontier-llm",
+  },
+  {
+    index: 2,
+    name: "Await Phone Approval (SMS / Email / Chat)",
+    laptopTools: "phone-bridge (SMS/Email/Chat SDK)",
+    cloudTools: "phone-bridge (SMS/Email/Chat SDK)",
+  },
+  {
+    index: 3,
+    name: "Execute Approved Action & Archive to Neon",
+    laptopTools: "local-commit + neon-sync",
+    cloudTools: "cloud-deploy + neon-sync + phone-receipt",
+  },
+] as const;
+
+export class TeleportAgentDO {
+  private state: DurableObjectState;
+  private env: Env;
+  private initialized = false;
+
+  constructor(state: DurableObjectState, env: Env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  private getCurrentTier(request?: Request): "laptop" | "cloud" {
+    const headerTier = request?.headers.get("x-compute-tier");
+    if (headerTier === "laptop" || headerTier === "cloud") return headerTier;
+    return this.env?.NODE_ROLE === "laptop" ? "laptop" : "cloud";
+  }
+
+  private ensureSchema() {
+    if (this.initialized) return;
+    this.state.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS mission (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        session_id TEXT NOT NULL DEFAULT 'default',
+        goal TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'idle',
+        current_step INTEGER NOT NULL DEFAULT 0,
+        last_tier TEXT NOT NULL DEFAULT 'unknown',
+        last_leader TEXT NOT NULL DEFAULT '',
+        teleport_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT ''
+      );
+      INSERT OR IGNORE INTO mission (id, status, current_step, last_tier, last_leader, teleport_count, updated_at)
+      VALUES (1, 'idle', 0, 'unknown', '', 0, '');
+
+      CREATE TABLE IF NOT EXISTS steps (
+        step_index INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        executed_on_tier TEXT,
+        executed_on_node TEXT,
+        capability_profile TEXT,
+        output TEXT,
+        completed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        leader_node TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS phone_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        direction TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        body TEXT NOT NULL,
+        delivery_status TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    this.initialized = true;
+  }
+
+  private broadcast(payload: Record<string, unknown>) {
+    const text = JSON.stringify({ ...payload, ts: new Date().toISOString() });
+    for (const ws of this.state.getWebSockets()) {
+      try {
+        ws.send(text);
+      } catch {
+        // Ignore closed sockets
+      }
+    }
+  }
+
+  private recordEvent(kind: string, tier: string, message: string) {
+    const now = new Date().toISOString();
+    this.state.storage.sql.exec(
+      `INSERT INTO events (kind, tier, leader_node, message, created_at) VALUES (?, ?, ?, ?, ?)`,
+      kind,
+      tier,
+      getProcessId(),
+      message,
+      now,
+    );
+    this.broadcast({ type: "event", kind, tier, leaderNode: getProcessId(), message });
+  }
+
+  private async syncToNeon(eventType: string, payload: Record<string, unknown>): Promise<string> {
+    if (!this.env?.NEON_HTTP_SQL_URL || !this.env?.NEON_CONNECTION_STRING) {
+      return "skipped (NEON_HTTP_SQL_URL not configured)";
+    }
+    try {
+      const res = await fetch(this.env.NEON_HTTP_SQL_URL, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "Neon-Connection-String": this.env.NEON_CONNECTION_STRING,
+        },
+        body: JSON.stringify({
+          query: `INSERT INTO duragob_agent_log (object_id, event_type, leader_node, payload_json, created_at) VALUES ($1, $2, $3, $4, NOW())`,
+          params: [this.state.id.toString(), eventType, getProcessId(), JSON.stringify(payload)],
+        }),
+      });
+      return res.ok ? "synced" : `neon-http-${res.status}`;
+    } catch {
+      return "neon-unreachable";
+    }
+  }
+
+  private async dispatchPhoneMessage(
+    channel: "sms" | "email" | "chat",
+    recipient: string,
+    body: string,
+  ): Promise<string> {
+    let deliveryStatus = "simulated-local";
+
+    if (
+      channel === "sms" &&
+      this.env?.TWILIO_ACCOUNT_SID &&
+      this.env?.TWILIO_AUTH_TOKEN &&
+      this.env?.TWILIO_FROM
+    ) {
+      const form = new URLSearchParams({
+        To: recipient || this.env.PHONE_TO || "",
+        From: this.env.TWILIO_FROM,
+        Body: body,
+      });
+      const auth = btoa(`${this.env.TWILIO_ACCOUNT_SID}:${this.env.TWILIO_AUTH_TOKEN}`);
+      const r = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${this.env.TWILIO_ACCOUNT_SID}/Messages.json`,
+        {
+          method: "POST",
+          headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+        },
+      ).catch(() => null);
+      deliveryStatus = r?.ok ? "sent-twilio" : `twilio-err-${r?.status ?? "net"}`;
+    } else if (channel === "email" && this.env?.RESEND_API_KEY) {
+      const r = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.env.RESEND_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: this.env.EMAIL_FROM ?? "duragob@example.com",
+          to: [recipient || this.env.EMAIL_TO || "user@example.com"],
+          subject: "[Duragob Agent] Action needed while laptop is away",
+          text: body,
+        }),
+      }).catch(() => null);
+      deliveryStatus = r?.ok ? "sent-resend" : `resend-err-${r?.status ?? "net"}`;
+    } else if (channel === "chat" && this.env?.CHAT_WEBHOOK_URL) {
+      const r = await fetch(this.env.CHAT_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: body, channel: "duragob", recipient }),
+      }).catch(() => null);
+      deliveryStatus = r?.ok ? "sent-webhook" : `webhook-err-${r?.status ?? "net"}`;
+    }
+
+    const now = new Date().toISOString();
+    this.state.storage.sql.exec(
+      `INSERT INTO phone_messages (direction, channel, sender, recipient, body, delivery_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      "outbound",
+      channel,
+      `agent@${getProcessId()}`,
+      recipient,
+      body,
+      deliveryStatus,
+      now,
+    );
+    this.broadcast({
+      type: "phone_message",
+      direction: "outbound",
+      channel,
+      sender: `agent@${getProcessId()}`,
+      recipient,
+      body,
+      deliveryStatus,
+    });
+    return deliveryStatus;
+  }
+
+  private detectTeleport(tier: "laptop" | "cloud") {
+    const m = this.state.storage.sql
+      .exec(`SELECT last_tier, last_leader, teleport_count, status FROM mission WHERE id = 1`)
+      .one() as { last_tier: string; last_leader: string; teleport_count: number; status: string };
+
+    const pid = getProcessId();
+    if (m.last_leader && m.last_leader !== pid) {
+      const nextCount = Number(m.teleport_count) + 1;
+      this.state.storage.sql.exec(
+        `UPDATE mission SET last_tier = ?, last_leader = ?, teleport_count = ?, updated_at = ? WHERE id = 1`,
+        tier,
+        pid,
+        nextCount,
+        new Date().toISOString(),
+      );
+      this.recordEvent(
+        "teleport",
+        tier,
+        `Teleported from ${m.last_tier} (${m.last_leader}) -> ${tier} (${pid}) with SQLite state intact`,
+      );
+      return true;
+    }
+
+    if (m.last_leader !== pid || m.last_tier !== tier) {
+      this.state.storage.sql.exec(
+        `UPDATE mission SET last_tier = ?, last_leader = ?, updated_at = ? WHERE id = 1`,
+        tier,
+        pid,
+        new Date().toISOString(),
+      );
+    }
+    return false;
+  }
+
+  private async advanceStep(tier: "laptop" | "cloud") {
+    this.detectTeleport(tier);
+    const m = this.state.storage.sql
+      .exec(`SELECT goal, status, current_step FROM mission WHERE id = 1`)
+      .one() as { goal: string; status: string; current_step: number };
+
+    if (m.status !== "running") return;
+
+    const stepIdx = Number(m.current_step);
+    const stepDef = MISSION_STEPS[stepIdx];
+    if (!stepDef) {
+      this.state.storage.sql.exec(
+        `UPDATE mission SET status = 'completed', updated_at = ? WHERE id = 1`,
+        new Date().toISOString(),
+      );
+      return;
+    }
+
+    const capProfile = tier === "laptop" ? stepDef.laptopTools : stepDef.cloudTools;
+    const now = new Date().toISOString();
+
+    if (stepIdx === 2) {
+      // Human-in-the-loop phone approval gate!
+      this.state.storage.sql.exec(
+        `INSERT OR REPLACE INTO steps (step_index, name, status, executed_on_tier, executed_on_node, capability_profile, output, completed_at)
+         VALUES (?, ?, 'waiting_approval', ?, ?, ?, ?, ?)`,
+        stepIdx,
+        stepDef.name,
+        tier,
+        getProcessId(),
+        capProfile,
+        `Paused on ${tier} (${getProcessId()}). Text/email "APPROVE" to continue.`,
+        now,
+      );
+      this.state.storage.sql.exec(
+        `UPDATE mission SET status = 'waiting_approval', updated_at = ? WHERE id = 1`,
+        now,
+      );
+      this.recordEvent(
+        "approval_requested",
+        tier,
+        `Step 3 paused for phone approval while running on ${tier} (${getProcessId()})`,
+      );
+      await this.dispatchPhoneMessage(
+        "sms",
+        this.env?.PHONE_TO ?? "+15550199",
+        `[Duragob on ${tier.toUpperCase()}] Mission "${m.goal}" is ready for sign-off. Reply APPROVE or REJECT.`,
+      );
+      await this.syncToNeon("approval_requested", { goal: m.goal, tier, step: stepDef.name });
+      this.broadcast({ type: "state", state: this.getSnapshot(tier) });
+      return;
+    }
+
+    const output = `Executed "${stepDef.name}" on ${tier} (${getProcessId()}) using [${capProfile}] for goal: ${m.goal}`;
+    this.state.storage.sql.exec(
+      `INSERT OR REPLACE INTO steps (step_index, name, status, executed_on_tier, executed_on_node, capability_profile, output, completed_at)
+       VALUES (?, ?, 'completed', ?, ?, ?, ?, ?)`,
+      stepIdx,
+      stepDef.name,
+      tier,
+      getProcessId(),
+      capProfile,
+      output,
+      now,
+    );
+
+    const nextStep = stepIdx + 1;
+    const isDone = nextStep >= MISSION_STEPS.length;
+    this.state.storage.sql.exec(
+      `UPDATE mission SET current_step = ?, status = ?, updated_at = ? WHERE id = 1`,
+      nextStep,
+      isDone ? "completed" : "running",
+      now,
+    );
+
+    this.recordEvent("step_completed", tier, output);
+    await this.syncToNeon("step_completed", { step: stepDef.name, tier, output });
+
+    if (isDone) {
+      await this.dispatchPhoneMessage(
+        "email",
+        this.env?.EMAIL_TO ?? "you@example.com",
+        `[Duragob Complete] Mission "${m.goal}" finished on ${tier.toUpperCase()} (${getProcessId()}). All checkpoints archived.`,
+      );
+    } else {
+      // Schedule next durable step via alarm — survives laptop close + cloud failover!
+      await this.state.storage.setAlarm(Date.now() + 2500);
+    }
+
+    this.broadcast({ type: "state", state: this.getSnapshot(tier) });
+  }
+
+  private getSnapshot(tier: "laptop" | "cloud") {
+    const mission = this.state.storage.sql.exec(`SELECT * FROM mission WHERE id = 1`).one();
+    const steps = this.state.storage.sql
+      .exec(`SELECT * FROM steps ORDER BY step_index ASC`)
+      .toArray();
+    const events = this.state.storage.sql
+      .exec(`SELECT * FROM events ORDER BY id DESC LIMIT 25`)
+      .toArray();
+    const phoneMessages = this.state.storage.sql
+      .exec(`SELECT * FROM phone_messages ORDER BY id ASC`)
+      .toArray();
+
+    return {
+      activeTier: tier,
+      leaderNode: getProcessId(),
+      connectedSockets: this.state.getWebSockets().length,
+      mission,
+      steps,
+      events,
+      phoneMessages,
+    };
+  }
+
+  async alarm(): Promise<void> {
+    this.ensureSchema();
+    const tier = this.getCurrentTier();
+    await this.advanceStep(tier);
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    this.ensureSchema();
+    const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+    if (text === "ping") {
+      ws.send(JSON.stringify({ type: "pong", leaderNode: getProcessId() }));
+    }
+  }
+
+  async webSocketClose(): Promise<void> {
+    // Handled cleanly by hibernatable WebSockets
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    this.ensureSchema();
+    const url = new URL(request.url);
+    const tier = this.getCurrentTier(request);
+    const entryNode = request.headers.get("x-entry-node") ?? getProcessId();
+
+    // Live WebSocket upgrade for real-time streaming
+    if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      this.detectTeleport(tier);
+      const pair = new WebSocketPair();
+      this.state.acceptWebSocket(pair[1]);
+      pair[1].send(JSON.stringify({ type: "state", state: this.getSnapshot(tier) }));
+      return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit);
+    }
+
+    // Start a new durable teleporting agent mission
+    if (request.method === "POST" && url.pathname.endsWith("/start")) {
+      const body = (await request.json().catch(() => ({}))) as { goal?: string; autoAdvance?: boolean };
+      const goal = body.goal?.trim() || "Audit repo, run checks, and prepare release PR";
+      const now = new Date().toISOString();
+
+      this.state.storage.sql.exec(`DELETE FROM steps`);
+      this.state.storage.sql.exec(`DELETE FROM events`);
+      this.state.storage.sql.exec(`DELETE FROM phone_messages`);
+
+      for (const s of MISSION_STEPS) {
+        this.state.storage.sql.exec(
+          `INSERT INTO steps (step_index, name, status) VALUES (?, ?, 'pending')`,
+          s.index,
+          s.name,
+        );
+      }
+
+      this.state.storage.sql.exec(
+        `UPDATE mission SET goal = ?, status = 'running', current_step = 0, last_tier = ?, last_leader = ?, teleport_count = 0, updated_at = ? WHERE id = 1`,
+        goal,
+        tier,
+        getProcessId(),
+        now,
+      );
+
+      this.recordEvent("mission_started", tier, `Started mission "${goal}" on ${tier} (${getProcessId()})`);
+      await this.advanceStep(tier);
+
+      return Response.json({
+        ok: true,
+        entryNode,
+        forwarded: entryNode !== getProcessId(),
+        ...this.getSnapshot(tier),
+      });
+    }
+
+    // Manually advance a step (handy for scripted demos & tests)
+    if (request.method === "POST" && url.pathname.endsWith("/step")) {
+      await this.advanceStep(tier);
+      return Response.json({
+        ok: true,
+        entryNode,
+        forwarded: entryNode !== getProcessId(),
+        ...this.getSnapshot(tier),
+      });
+    }
+
+    // Inbound phone/chat webhook: SMS (Twilio form or JSON), Email, or Chat SDK
+    if (request.method === "POST" && url.pathname.includes("/inbound/")) {
+      this.detectTeleport(tier);
+      const channel = (url.pathname.split("/inbound/")[1] ?? "sms") as "sms" | "email" | "chat";
+      const contentType = request.headers.get("content-type") ?? "";
+
+      let sender = "phone-user";
+      let text = "";
+
+      if (contentType.includes("application/x-www-form-urlencoded")) {
+        const form = new URLSearchParams(await request.text());
+        sender = form.get("From") ?? "twilio-sms";
+        text = (form.get("Body") ?? "").trim();
+      } else {
+        const json = (await request.json().catch(() => ({}))) as {
+          from?: string;
+          sender?: string;
+          text?: string;
+          body?: string;
+        };
+        sender = json.from ?? json.sender ?? `${channel}-user`;
+        text = (json.text ?? json.body ?? "").trim();
+      }
+
+      const now = new Date().toISOString();
+      this.state.storage.sql.exec(
+        `INSERT INTO phone_messages (direction, channel, sender, recipient, body, delivery_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        "inbound",
+        channel,
+        sender,
+        `agent@${getProcessId()}`,
+        text,
+        "received",
+        now,
+      );
+
+      this.broadcast({
+        type: "phone_message",
+        direction: "inbound",
+        channel,
+        sender,
+        body: text,
+      });
+
+      const upper = text.toUpperCase();
+      const m = this.state.storage.sql
+        .exec(`SELECT status, current_step FROM mission WHERE id = 1`)
+        .one() as { status: string; current_step: number };
+
+      let reply = `Received on ${tier} (${getProcessId()}): "${text}"`;
+
+      if (m.status === "waiting_approval" && (upper.includes("APPROVE") || upper === "YES" || upper === "Y")) {
+        this.state.storage.sql.exec(
+          `UPDATE steps SET status = 'completed', output = ?, completed_at = ? WHERE step_index = 2`,
+          `Approved via ${channel.toUpperCase()} by ${sender} on ${tier} (${getProcessId()})`,
+          now,
+        );
+        this.state.storage.sql.exec(
+          `UPDATE mission SET status = 'running', current_step = 3, updated_at = ? WHERE id = 1`,
+          now,
+        );
+        this.recordEvent("approved_via_phone", tier, `Approved via ${channel} from ${sender} -> resuming Step 4`);
+        await this.advanceStep(tier);
+        reply = `Approved! Step 4 completed on ${tier.toUpperCase()} (${getProcessId()}).`;
+      } else if (m.status === "waiting_approval" && (upper.includes("REJECT") || upper === "NO")) {
+        this.state.storage.sql.exec(
+          `UPDATE steps SET status = 'rejected', output = ?, completed_at = ? WHERE step_index = 2`,
+          `Rejected via ${channel.toUpperCase()} by ${sender}`,
+          now,
+        );
+        this.state.storage.sql.exec(
+          `UPDATE mission SET status = 'rejected', updated_at = ? WHERE id = 1`,
+          now,
+        );
+        this.recordEvent("rejected_via_phone", tier, `Mission rejected via ${channel} by ${sender}`);
+        reply = `Mission halted per your ${channel} reply.`;
+      } else {
+        this.recordEvent("phone_instruction", tier, `Inbound ${channel} from ${sender}: "${text}"`);
+      }
+
+      await this.syncToNeon("inbound_message", { channel, sender, text, tier });
+      this.broadcast({ type: "state", state: this.getSnapshot(tier) });
+
+      if (contentType.includes("application/x-www-form-urlencoded")) {
+        return new Response(`<?xml version="1.0" encoding="UTF-8"?><Response><Message>${reply}</Message></Response>`, {
+          headers: { "content-type": "text/xml" },
+        });
+      }
+
+      return Response.json({
+        ok: true,
+        reply,
+        entryNode,
+        forwarded: entryNode !== getProcessId(),
+        ...this.getSnapshot(tier),
+      });
+    }
+
+    this.detectTeleport(tier);
+    return Response.json({
+      entryNode,
+      forwarded: entryNode !== getProcessId(),
+      ...this.getSnapshot(tier),
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Router & Interactive "Laptop ↔ Cloud + Phone" Dashboard
+// ---------------------------------------------------------------------------
+function forwardWithEntryNode(request: Request, env: Env): Request {
   const headers = new Headers(request.headers);
   headers.set("x-entry-node", getProcessId());
+  if (!headers.has("x-compute-tier")) {
+    headers.set("x-compute-tier", env?.NODE_ROLE === "laptop" ? "laptop" : "cloud");
+  }
   return new Request(request.url, {
     method: request.method,
     headers,
@@ -453,115 +1035,169 @@ const DASHBOARD_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Duragob — Cloud-Agnostic Durable Objects</title>
+  <title>Duragob — Local ↔ Cloud Teleporting AI Agent</title>
   <style>
-    :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --green:#3fb950; }
+    :root { color-scheme: dark; --bg:#0b0f17; --card:#131a26; --border:#263042; --fg:#e6edf3; --muted:#8b9bb4; --accent:#58a6ff; --green:#3fb950; --amber:#d29922; --purple:#a371f7; }
     * { box-sizing: border-box; }
-    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); padding:24px; max-width:920px; margin-inline:auto; }
-    h1 { margin:0 0 6px; font-size:1.6rem; }
-    p.sub { margin:0 0 20px; color:var(--muted); }
-    .badge { display:inline-block; font-family:ui-monospace,monospace; font-size:12px; padding:3px 8px; border-radius:999px; background:#1f2937; border:1px solid var(--border); color:var(--accent); }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
-    .card h2 { margin:0 0 8px; font-size:1.05rem; }
-    .row { display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap; }
-    input { background:var(--bg); border:1px solid var(--border); color:var(--fg); border-radius:6px; padding:6px 10px; flex:1; min-width:110px; }
-    button { background:var(--accent); color:#0b0f17; border:none; border-radius:6px; padding:6px 12px; font-weight:600; cursor:pointer; }
-    button.sec { background:#21262d; color:var(--fg); border:1px solid var(--border); }
-    pre { background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:10px; font-size:12px; overflow:auto; max-height:220px; margin:8px 0 0; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); padding:24px; max-width:1080px; margin-inline:auto; }
+    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:20px; }
+    h1 { margin:0; font-size:1.5rem; }
+    .sub { margin:4px 0 0; color:var(--muted); font-size:0.9rem; }
+    .pill { font-family:ui-monospace,monospace; font-size:12px; padding:5px 10px; border-radius:999px; border:1px solid var(--border); background:#182234; }
+    .pill.laptop { border-color:var(--green); color:var(--green); }
+    .pill.cloud { border-color:var(--purple); color:var(--purple); }
+    .layout { display:grid; grid-template-columns:1.3fr 1fr; gap:18px; }
+    @media (max-width: 820px) { .layout { grid-template-columns:1fr; } }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+    .card h2 { margin:0 0 12px; font-size:1rem; display:flex; justify-content:space-between; align-items:center; }
+    .row { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
+    input, select { background:var(--bg); border:1px solid var(--border); color:var(--fg); border-radius:8px; padding:8px 10px; font-size:13px; }
+    input { flex:1; min-width:140px; }
+    button { background:var(--accent); color:#0b0f17; border:none; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; font-size:13px; }
+    button.sec { background:#1d2636; color:var(--fg); border:1px solid var(--border); }
+    button.approve { background:var(--green); color:#07130a; }
+    .step { padding:10px; border:1px solid var(--border); border-radius:8px; margin-bottom:8px; background:var(--bg); }
+    .step-top { display:flex; justify-content:space-between; font-size:13px; font-weight:600; }
+    .step-meta { font-size:12px; color:var(--muted); margin-top:4px; font-family:ui-monospace,monospace; }
+    .badge { font-size:11px; padding:2px 7px; border-radius:999px; font-family:ui-monospace,monospace; }
+    .badge.completed { background:#133520; color:var(--green); }
+    .badge.waiting_approval { background:#3b2c0c; color:var(--amber); }
+    .badge.pending { background:#1c2330; color:var(--muted); }
+    .phone { display:flex; flex-direction:column; gap:8px; max-height:300px; overflow:auto; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:10px; margin-bottom:10px; }
+    .bubble { max-width:85%; padding:8px 11px; border-radius:10px; font-size:13px; line-height:1.35; }
+    .bubble.outbound { align-self:flex-start; background:#1c2638; border:1px solid var(--border); }
+    .bubble.inbound { align-self:flex-end; background:#183a24; border:1px solid #265c37; }
+    .bubble .meta { font-size:10px; color:var(--muted); margin-bottom:3px; font-family:ui-monospace,monospace; }
+    pre { background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:10px; font-size:11px; max-height:180px; overflow:auto; margin:0; }
   </style>
 </head>
 <body>
-  <h1>Duragob — Durable Agnostic Object</h1>
-  <p class="sub">Self-hosted distributed Durable Objects on <code>workerd</code> + <code>alchemy.run</code>.
-    <span class="badge" id="nodeBadge">loading node...</span>
-  </p>
+  <header>
+    <div>
+      <h1>Duragob — Local ↔ Cloud Teleporting AI Agent</h1>
+      <p class="sub">Auto local compute until you close your laptop → seamless cloud takeover via shared S3/R2 + Neon + Phone Messaging</p>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <span class="pill" id="tierPill">connecting...</span>
+      <span class="pill" id="wsPill">WS: connecting</span>
+    </div>
+  </header>
 
-  <div class="grid">
+  <div class="layout">
     <div class="card">
-      <h2>1. Distributed Counter</h2>
+      <h2>Durable Agent Mission <span id="teleportBadge" class="badge pending">0 teleports</span></h2>
       <div class="row">
-        <input id="counterName" value="global-counter" />
-        <button onclick="incCounter()">+1</button>
-        <button class="sec" onclick="readCounter()">Read</button>
+        <input id="sessionId" value="my-agent" style="max-width:130px" />
+        <input id="goalInput" value="Audit repo, run checks, and draft release PR" />
+        <button onclick="startMission()">Start</button>
+        <button class="sec" onclick="refreshState()">Refresh</button>
       </div>
-      <pre id="counterOut">Click +1 to hit this node and route to the DO leader.</pre>
+      <div id="stepsBox"></div>
+      <h2 style="margin-top:14px">Live Event Log</h2>
+      <pre id="eventLog">Waiting for events...</pre>
     </div>
 
     <div class="card">
-      <h2>2. AI Agent Session</h2>
-      <div class="row">
-        <input id="agentId" value="agent-01" />
-        <input id="agentMsg" value="Summarize Q4 metrics" />
+      <h2>Phone Bridge (SMS / Email / Chat SDK)</h2>
+      <div class="phone" id="phoneBox">
+        <div class="bubble outbound"><div class="meta">system</div>Start a mission — when it hits Step 3 (even after your laptop closes!), it will text/email your phone here.</div>
       </div>
       <div class="row">
-        <button onclick="sendMsg()">Append</button>
-        <button class="sec" onclick="scheduleAlarm()">Alarm (2s)</button>
-        <button class="sec" onclick="readAgent()">Read</button>
-      </div>
-      <pre id="agentOut">SQLite-backed agent memory + durable alarms.</pre>
-    </div>
-
-    <div class="card">
-      <h2>3. Mutex &amp; Rate Limiter</h2>
-      <div class="row">
-        <input id="lockKey" value="deploy-prod" />
-        <input id="lockHolder" value="worker-a" />
+        <select id="channelSelect">
+          <option value="sms">SMS (Twilio)</option>
+          <option value="email">Email (Resend/CF)</option>
+          <option value="chat">Chat SDK</option>
+        </select>
+        <input id="phoneInput" placeholder="Reply APPROVE or send an instruction..." />
       </div>
       <div class="row">
-        <button onclick="acquireLock()">Acquire</button>
-        <button class="sec" onclick="releaseLock()">Release</button>
-        <button class="sec" onclick="hitRateLimit()">Rate Limit</button>
+        <button class="approve" onclick="sendPhone('APPROVE')">Reply APPROVE</button>
+        <button class="sec" onclick="sendPhone()">Send Reply</button>
       </div>
-      <pre id="lockOut">Single-writer fencing tokens &amp; token bucket.</pre>
     </div>
   </div>
 
   <script>
-    fetch('/api/node').then(r=>r.json()).then(d=>{
-      document.getElementById('nodeBadge').textContent = 'entry process: ' + d.processId;
-    });
-    const show = (id, data) => document.getElementById(id).textContent = JSON.stringify(data, null, 2);
-    async function incCounter() {
-      const name = encodeURIComponent(document.getElementById('counterName').value);
-      const r = await fetch('/api/counter/' + name + '/increment', { method:'POST', body: JSON.stringify({ delta: 1 }) });
-      show('counterOut', await r.json());
+    let ws = null;
+    const sid = () => encodeURIComponent(document.getElementById('sessionId').value || 'my-agent');
+
+    function render(data) {
+      const pill = document.getElementById('tierPill');
+      const tier = data.activeTier || 'cloud';
+      pill.className = 'pill ' + tier;
+      pill.textContent = (tier === 'laptop' ? '💻 LAPTOP' : '☁️ CLOUD') + ' · node ' + data.leaderNode;
+
+      const tCount = data.mission?.teleport_count ?? 0;
+      const tb = document.getElementById('teleportBadge');
+      tb.textContent = tCount + (tCount === 1 ? ' teleport' : ' teleports');
+      tb.className = 'badge ' + (tCount > 0 ? 'completed' : 'pending');
+
+      const stepsBox = document.getElementById('stepsBox');
+      stepsBox.innerHTML = (data.steps || []).map(s => {
+        const where = s.executed_on_tier ? (s.executed_on_tier === 'laptop' ? '💻 laptop' : '☁️ cloud') + ' (' + s.executed_on_node + ') · ' + s.capability_profile : 'queued';
+        return '<div class="step"><div class="step-top"><span>' + (s.step_index + 1) + '. ' + s.name + '</span><span class="badge ' + s.status + '">' + s.status + '</span></div><div class="step-meta">' + where + '</div></div>';
+      }).join('');
+
+      const phoneBox = document.getElementById('phoneBox');
+      if (data.phoneMessages && data.phoneMessages.length) {
+        phoneBox.innerHTML = data.phoneMessages.map(m =>
+          '<div class="bubble ' + m.direction + '"><div class="meta">' + m.direction.toUpperCase() + ' · ' + m.channel.toUpperCase() + ' · ' + m.delivery_status + '</div>' + m.body + '</div>'
+        ).join('');
+        phoneBox.scrollTop = phoneBox.scrollHeight;
+      }
+
+      document.getElementById('eventLog').textContent = (data.events || [])
+        .map(e => '[' + e.tier + ':' + e.leader_node + '] ' + e.kind + ' — ' + e.message)
+        .join('\\n') || 'No events yet.';
     }
-    async function readCounter() {
-      const name = encodeURIComponent(document.getElementById('counterName').value);
-      show('counterOut', await (await fetch('/api/counter/' + name)).json());
+
+    function connectWS() {
+      if (ws) try { ws.close(); } catch {}
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(proto + '//' + location.host + '/api/teleport/' + sid() + '/ws');
+      ws.onopen = () => document.getElementById('wsPill').textContent = 'WS: live';
+      ws.onclose = () => {
+        document.getElementById('wsPill').textContent = 'WS: reconnecting...';
+        setTimeout(connectWS, 1500);
+      };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'state') render(msg.state);
+        else refreshState();
+      };
     }
-    async function sendMsg() {
-      const id = encodeURIComponent(document.getElementById('agentId').value);
-      const content = document.getElementById('agentMsg').value;
-      await fetch('/api/agent/' + id + '/message', { method:'POST', body: JSON.stringify({ role:'user', content }) });
-      readAgent();
+
+    async function refreshState() {
+      const r = await fetch('/api/teleport/' + sid());
+      if (r.ok) render(await r.json());
     }
-    async function scheduleAlarm() {
-      const id = encodeURIComponent(document.getElementById('agentId').value);
-      show('agentOut', await (await fetch('/api/agent/' + id + '/schedule', { method:'POST', body: JSON.stringify({ delayMs: 2000 }) })).json());
+
+    async function startMission() {
+      const goal = document.getElementById('goalInput').value;
+      const r = await fetch('/api/teleport/' + sid() + '/start', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ goal }),
+      });
+      if (r.ok) render(await r.json());
     }
-    async function readAgent() {
-      const id = encodeURIComponent(document.getElementById('agentId').value);
-      show('agentOut', await (await fetch('/api/agent/' + id)).json());
+
+    async function sendPhone(overrideText) {
+      const channel = document.getElementById('channelSelect').value;
+      const input = document.getElementById('phoneInput');
+      const text = overrideText || input.value.trim();
+      if (!text) return;
+      input.value = '';
+      const r = await fetch('/api/teleport/' + sid() + '/inbound/' + channel, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sender: '+1-phone', text }),
+      });
+      if (r.ok) render(await r.json());
     }
-    async function acquireLock() {
-      const k = encodeURIComponent(document.getElementById('lockKey').value);
-      const holder = document.getElementById('lockHolder').value;
-      const r = await fetch('/api/lock/' + k + '/acquire', { method:'POST', body: JSON.stringify({ holder, ttlMs: 15000 }) });
-      show('lockOut', { status: r.status, ...(await r.json()) });
-    }
-    async function releaseLock() {
-      const k = encodeURIComponent(document.getElementById('lockKey').value);
-      const holder = document.getElementById('lockHolder').value;
-      const r = await fetch('/api/lock/' + k + '/release', { method:'POST', body: JSON.stringify({ holder }) });
-      show('lockOut', { status: r.status, ...(await r.json()) });
-    }
-    async function hitRateLimit() {
-      const k = encodeURIComponent(document.getElementById('lockKey').value);
-      const r = await fetch('/api/lock/' + k + '/ratelimit', { method:'POST', body: JSON.stringify({ capacity: 3, refillPerSec: 0.5 }) });
-      show('lockOut', { status: r.status, ...(await r.json()) });
-    }
+
+    connectWS();
+    refreshState();
   </script>
 </body>
 </html>`;
@@ -582,26 +1218,33 @@ export default {
         processId: getProcessId(),
         startedAt: getProcessStartedAt(),
         runtime: "workerd",
+        role: env?.NODE_ROLE ?? "cloud",
         cloudTarget: env?.CLOUD_TARGET ?? "self-hosted",
       });
+    }
+
+    // /api/teleport/:sessionId[/start|/step|/ws|/inbound/:channel]
+    if (segments[0] === "api" && segments[1] === "teleport" && segments[2]) {
+      const id = ctx.exports.TeleportAgentDO.idFromName(decodeURIComponent(segments[2]));
+      return ctx.exports.TeleportAgentDO.get(id).fetch(forwardWithEntryNode(request, env));
     }
 
     // /api/counter/:name[/increment]
     if (segments[0] === "api" && segments[1] === "counter" && segments[2]) {
       const id = ctx.exports.CounterDO.idFromName(decodeURIComponent(segments[2]));
-      return ctx.exports.CounterDO.get(id).fetch(forwardWithEntryNode(request));
+      return ctx.exports.CounterDO.get(id).fetch(forwardWithEntryNode(request, env));
     }
 
     // /api/agent/:sessionId[/message|/checkpoint|/schedule]
     if (segments[0] === "api" && segments[1] === "agent" && segments[2]) {
       const id = ctx.exports.AgentSessionDO.idFromName(decodeURIComponent(segments[2]));
-      return ctx.exports.AgentSessionDO.get(id).fetch(forwardWithEntryNode(request));
+      return ctx.exports.AgentSessionDO.get(id).fetch(forwardWithEntryNode(request, env));
     }
 
     // /api/lock/:resource[/acquire|/release|/ratelimit]
     if (segments[0] === "api" && segments[1] === "lock" && segments[2]) {
       const id = ctx.exports.LockDO.idFromName(decodeURIComponent(segments[2]));
-      return ctx.exports.LockDO.get(id).fetch(forwardWithEntryNode(request));
+      return ctx.exports.LockDO.get(id).fetch(forwardWithEntryNode(request, env));
     }
 
     return Response.json(
@@ -610,6 +1253,11 @@ export default {
         routes: [
           "GET  /",
           "GET  /api/node",
+          "GET  /api/teleport/:sessionId",
+          "WS   /api/teleport/:sessionId/ws",
+          "POST /api/teleport/:sessionId/start",
+          "POST /api/teleport/:sessionId/step",
+          "POST /api/teleport/:sessionId/inbound/:channel  (sms | email | chat)",
           "GET  /api/counter/:name",
           "POST /api/counter/:name/increment",
           "GET  /api/agent/:sessionId",

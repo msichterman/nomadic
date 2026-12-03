@@ -120,6 +120,7 @@ export const deployDockerCluster = (
           WORKERD_CLUSTER_BUCKET: `s3://cluster/${cfg.bucketPrefix}`,
           WORKERD_CLUSTER_KEY: clusterKey.text,
           WORKERD_CLUSTER_STOP_TIMEOUT_MS: "5000",
+          NODE_ROLE: i === 1 ? "laptop" : "cloud",
           // Reference rustfs + bucketInit so Alchemy creates them first.
           DURAGOB_STORAGE_CONTAINER: rustfs.name,
           DURAGOB_BUCKET_INIT: bucketInit.name,

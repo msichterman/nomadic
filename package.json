@@ -10,9 +10,12 @@
     "deploy:k8s": "TARGET=kubernetes alchemy deploy",
     "deploy:aws": "TARGET=aws alchemy deploy",
     "deploy:cf": "TARGET=cloudflare alchemy deploy",
+    "deploy:neon": "TARGET=neon alchemy deploy",
+    "relay": "bun run relay/connect-relay.ts",
     "destroy": "alchemy destroy",
     "verify": "bun run scripts/verify-cluster.ts",
     "verify:failover": "bun run scripts/verify-cluster.ts --failover",
+    "verify:teleport": "bun run scripts/verify-teleport.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
@@ -30,6 +33,7 @@
     "@alchemy.run/cloudflare": "^2.0.0-beta.88",
     "@alchemy.run/docker": "^2.0.0-beta.88",
     "@alchemy.run/kubernetes": "^2.0.0-beta.88",
+    "@alchemy.run/neon": "^2.0.0-beta.88",
     "@effect/platform-bun": "^4.2.0",
     "@effect/platform-node": "^4.2.0",
     "alchemy": "^2.0.0-beta.88",
