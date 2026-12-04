@@ -4,9 +4,18 @@
 
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { AgentModel, makeAgentModelLayer, type ChatTurn } from "./services/AgentModel.ts";
+import * as Schema from "effect/Schema";
+import { LanguageModel } from "effect/ai";
+import {
+  ArtifactUploadInput,
+  MachineDispatchInput,
+  MachineRegisterInput,
+  TaskChunkInput,
+  ThreadMessageInput,
+} from "./schemas.ts";
+import { makeLanguageModelLayer } from "./services/AgentModel.ts";
 import { verifyBearerToken, verifyHmacSha256 } from "./services/Auth.ts";
-import { BlobStore, makeBlobStoreLayer } from "./services/BlobStore.ts";
+import { Files, makeFilesLayer } from "./services/BlobStore.ts";
 import { DurableObjectChatStateAdapter, type SqlStorageLike } from "./services/ChatState.ts";
 
 let _processId: string | null = null;
@@ -135,8 +144,8 @@ export class TeleportAgentDO {
     this.initialized = true;
   }
 
-  private blobLayer() {
-    return makeBlobStoreLayer({
+  private filesLayer() {
+    return makeFilesLayer({
       r2Binding: this.env?.ARTIFACTS,
       endpoint: this.env?.BLOB_ENDPOINT,
       bucket: this.env?.BLOB_BUCKET,
@@ -144,19 +153,6 @@ export class TeleportAgentDO {
       accessKeyId: this.env?.BLOB_ACCESS_KEY_ID,
       secretAccessKey: this.env?.BLOB_SECRET_ACCESS_KEY,
     });
-  }
-
-  private servicesLayer() {
-    return Layer.mergeAll(
-      this.blobLayer(),
-      makeAgentModelLayer({
-        localModelUrl: this.env?.LOCAL_MODEL_URL,
-        localModelName: this.env?.LOCAL_MODEL_NAME,
-        cloudModelUrl: this.env?.CLOUD_MODEL_URL,
-        cloudModelName: this.env?.CLOUD_MODEL_NAME,
-        cloudApiKey: this.env?.CLOUD_API_KEY,
-      }),
-    );
   }
 
   private async postChatReply(channel: string | undefined, threadTs: string | undefined, text: string) {
@@ -273,33 +269,53 @@ export class TeleportAgentDO {
 
     // POST /messages (or chat SDK webhook routed here)
     if (request.method === "POST" && url.pathname.endsWith("/messages")) {
-      const body = (await request.json().catch(() => ({}))) as {
-        sender?: string;
-        text?: string;
-        channel?: string;
-        threadTs?: string;
-        attachment?: { name: string; content: string; contentType?: string };
-      };
+      const raw = await request.json().catch(() => null);
+      let body: typeof ThreadMessageInput.Type;
+      try {
+        body = Schema.decodeUnknownSync(ThreadMessageInput)(raw);
+      } catch {
+        return Response.json({ error: "Invalid message payload (text is required)" }, { status: 400 });
+      }
       const sender = body.sender ?? "user";
-      const text = (body.text ?? "").trim();
+      const text = body.text.trim();
       if (!text) {
         return Response.json({ error: "text is required" }, { status: 400 });
       }
 
       const self = this;
-      const program = Effect.gen(function* () {
-        const teleported = self.detectTeleport(tier, platform, threadKey);
+      const teleported = this.detectTeleport(tier, platform, threadKey);
+      const countBefore = this.state.storage.sql
+        .exec(`SELECT COUNT(*) AS cnt FROM thread_messages WHERE role = 'user'`)
+        .one();
+      const turnCount = Number(countBefore.cnt) + 1;
 
+      const modelLayer = makeLanguageModelLayer({
+        tier,
+        threadId: threadKey,
+        platform,
+        leaderNode: getProcessId(),
+        teleported,
+        turnCount,
+        localModelUrl: this.env?.LOCAL_MODEL_URL,
+        localModelName: this.env?.LOCAL_MODEL_NAME,
+        cloudModelUrl: this.env?.CLOUD_MODEL_URL,
+        cloudModelName: this.env?.CLOUD_MODEL_NAME,
+        cloudApiKey: this.env?.CLOUD_API_KEY,
+      });
+
+      const program = Effect.gen(function* () {
         // Subscribe thread in chat SDK's SQLite StateAdapter (zero Redis!)
         yield* Effect.promise(() => self.chatState!.subscribe(threadKey));
         const subscribed = yield* Effect.promise(() => self.chatState!.isSubscribed(threadKey));
 
-        // Optional attachment uploaded via files-sdk Effect BlobStore
+        // Optional attachment uploaded via native `files-sdk/effect` Files service
         let artifactKey: string | null = null;
         if (body.attachment?.name && body.attachment?.content !== undefined) {
-          const blobs = yield* BlobStore;
+          const files = yield* Files;
           const key = `artifacts/${threadKey}/${body.attachment.name}`;
-          yield* blobs.put(key, body.attachment.content, body.attachment.contentType);
+          yield* files.upload(key, body.attachment.content, {
+            contentType: body.attachment.contentType ?? "text/plain; charset=utf-8",
+          });
           artifactKey = key;
         }
 
@@ -318,22 +334,13 @@ export class TeleportAgentDO {
         const rows = self.state.storage.sql
           .exec(`SELECT role, text FROM thread_messages ORDER BY id ASC LIMIT 30`)
           .toArray();
-        const history: ChatTurn[] = rows.map((r) => ({
-          role: r.role === "assistant" ? "assistant" : "user",
+        const prompt = rows.map((r) => ({
+          role: (r.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
           content: String(r.text),
         }));
-        const turnCount = history.filter((m) => m.role === "user").length;
 
-        // Tier-aware Effect AgentModel (local Ollama on laptop -> cloud model on failover)
-        const model = yield* AgentModel;
-        const generated = yield* model.generate({
-          tier,
-          threadId: threadKey,
-          platform,
-          leaderNode: getProcessId(),
-          teleported,
-          history,
-        });
+        // Native `effect/ai` LanguageModel.generateText
+        const generated = yield* LanguageModel.generateText({ prompt });
         const replyText = generated.text;
 
         self.state.storage.sql.exec(
@@ -356,8 +363,6 @@ export class TeleportAgentDO {
           tier,
           leaderNode: getProcessId(),
           teleported,
-          model: generated.model,
-          provider: generated.provider,
           userText: text,
           replyText,
           artifactKey,
@@ -375,34 +380,34 @@ export class TeleportAgentDO {
           leaderNode: getProcessId(),
           forwarded: entryNode !== getProcessId(),
           turnCount,
-          model: generated.model,
-          provider: generated.provider,
           reply: replyText,
           artifactKey,
           teleportCount: Number(meta.teleport_count),
         };
-      }).pipe(Effect.provide(this.servicesLayer()));
+      }).pipe(Effect.provide(Layer.mergeAll(this.filesLayer(), modelLayer)));
 
       const result = await Effect.runPromise(program);
       return Response.json(result);
     }
 
-    // POST /artifacts — store a file via files-sdk Effect BlobStore
+    // POST /artifacts — store a file via native `files-sdk/effect`
     if (request.method === "POST" && url.pathname.endsWith("/artifacts")) {
-      const body = (await request.json().catch(() => ({}))) as {
-        name?: string;
-        content?: string;
-        contentType?: string;
-      };
-      if (!body.name || body.content === undefined) {
+      const raw = await request.json().catch(() => null);
+      let body: typeof ArtifactUploadInput.Type;
+      try {
+        body = Schema.decodeUnknownSync(ArtifactUploadInput)(raw);
+      } catch {
         return Response.json({ error: "name and content are required" }, { status: 400 });
       }
 
       const key = `artifacts/${threadKey}/${body.name}`;
       const program = Effect.gen(function* () {
-        const blobs = yield* BlobStore;
-        return yield* blobs.put(key, body.content!, body.contentType);
-      }).pipe(Effect.provide(this.blobLayer()));
+        const files = yield* Files;
+        const res = yield* files.upload(key, body.content, {
+          contentType: body.contentType ?? "text/plain; charset=utf-8",
+        });
+        return { key: res.key, size: res.size };
+      }).pipe(Effect.provide(this.filesLayer()));
 
       const uploaded = await Effect.runPromise(program);
       return Response.json({
@@ -413,14 +418,23 @@ export class TeleportAgentDO {
       });
     }
 
-    // GET /artifacts/:name — read back a file via files-sdk Effect BlobStore
+    // GET /artifacts/:name — read back a file via native `files-sdk/effect`
     if (request.method === "GET" && url.pathname.includes("/artifacts/")) {
       const name = decodeURIComponent(url.pathname.split("/artifacts/")[1] ?? "");
       const key = `artifacts/${threadKey}/${name}`;
       const program = Effect.gen(function* () {
-        const blobs = yield* BlobStore;
-        return yield* blobs.get(key);
-      }).pipe(Effect.provide(this.blobLayer()));
+        const files = yield* Files;
+        const exists = yield* files.exists(key);
+        if (!exists) return null;
+        const file = yield* files.download(key);
+        const text = yield* file.text;
+        return {
+          key,
+          size: file.size,
+          contentType: file.contentType ?? "application/octet-stream",
+          text,
+        };
+      }).pipe(Effect.provide(this.filesLayer()));
 
       const found = await Effect.runPromise(program);
       if (!found) return Response.json({ error: "Not Found", key }, { status: 404 });
@@ -435,8 +449,9 @@ export class TeleportAgentDO {
     this.detectTeleport(tier, platform, threadKey);
     const self = this;
     const snapshotProgram = Effect.gen(function* () {
-      const blobs = yield* BlobStore;
-      const artifacts = yield* blobs.list(`artifacts/${threadKey}/`);
+      const files = yield* Files;
+      const listed = yield* files.list({ prefix: `artifacts/${threadKey}/` });
+      const artifacts = listed.items.map((f) => f.key);
       const subscribed = yield* Effect.promise(() => self.chatState!.isSubscribed(threadKey));
       const meta = self.state.storage.sql.exec(`SELECT * FROM thread_meta WHERE id = 1`).one();
       const messages = self.state.storage.sql
@@ -454,7 +469,7 @@ export class TeleportAgentDO {
         artifacts,
         messages,
       };
-    }).pipe(Effect.provide(this.blobLayer()));
+    }).pipe(Effect.provide(this.filesLayer()));
 
     return Response.json(await Effect.runPromise(snapshotProgram));
   }
@@ -713,15 +728,8 @@ export class MachineRegistryDO {
 
     // POST /api/machines/register — join or heartbeat a computer into the mesh
     if (request.method === "POST" && url.pathname.endsWith("/register")) {
-      const b = (await request.json().catch(() => ({}))) as {
-        machineId?: string;
-        name?: string;
-        tier?: string;
-        endpoint?: string;
-        tags?: string[];
-        pairingCode?: string;
-        offline?: boolean;
-      };
+      const raw = await request.json().catch(() => ({}));
+      const b = Schema.decodeUnknownSync(MachineRegisterInput)(raw);
       if (b.pairingCode) {
         const found = this.state.storage.sql
           .exec(`SELECT code, expires_at FROM pairing_codes WHERE code = ?`, b.pairingCode)
@@ -759,13 +767,11 @@ export class MachineRegistryDO {
 
     // POST /api/machines/dispatch — targeted (@macbook) or tag-matched (gpu) dispatch with auto-fallback
     if (request.method === "POST" && url.pathname.endsWith("/dispatch")) {
-      const b = (await request.json().catch(() => ({}))) as {
-        targetMachine?: string;
-        requiredTag?: string;
-        command?: string;
-        payload?: unknown;
-      };
-      if (!b.command) {
+      const raw = await request.json().catch(() => null);
+      let b: typeof MachineDispatchInput.Type;
+      try {
+        b = Schema.decodeUnknownSync(MachineDispatchInput)(raw);
+      } catch {
         return Response.json({ error: "command is required" }, { status: 400 });
       }
 
@@ -861,7 +867,8 @@ export class MachineRegistryDO {
     if (request.method === "POST" && url.pathname.endsWith("/chunk")) {
       const parts = url.pathname.split("/").filter(Boolean);
       const taskId = decodeURIComponent(parts[3] ?? "");
-      const b = (await request.json().catch(() => ({}))) as { stream?: string; chunk?: string };
+      const raw = await request.json().catch(() => null);
+      const b = Schema.decodeUnknownSync(TaskChunkInput)(raw);
       this.state.storage.sql.exec(
         `INSERT INTO task_chunks (task_id, stream, chunk, created_at) VALUES (?, ?, ?, ?)`,
         taskId,
