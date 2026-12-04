@@ -31,10 +31,21 @@ export const MachineRegisterInput = Schema.Struct({
 });
 
 export const MachineDispatchInput = Schema.Struct({
+  label: Schema.optional(Schema.String),
   targetMachine: Schema.optional(Schema.String),
   requiredTag: Schema.optional(Schema.String),
   command: Schema.String,
   payload: Schema.optional(Schema.Unknown),
+});
+
+export const TaskSendInput = Schema.Struct({
+  message: Schema.String,
+  sender: Schema.optional(Schema.String),
+});
+
+export const TaskStatusInput = Schema.Struct({
+  programStatus: Schema.Literals(["working", "waiting_on_you", "done", "failed"]),
+  note: Schema.optional(Schema.String),
 });
 
 export const TaskChunkInput = Schema.Struct({

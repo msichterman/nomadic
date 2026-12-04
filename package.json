@@ -1,8 +1,19 @@
 {
   "name": "nomadic",
-  "description": "Nomadic — Cloud-agnostic, laptop-to-cloud teleporting Durable Objects powered by workerd + Alchemy",
+  "version": "0.1.0",
+  "description": "Cloud-agnostic Durable Objects, immortal chat threads, and multi-machine agent mesh built on Effect, workerd, and Alchemy.",
   "type": "module",
-  "private": true,
+  "bin": {
+    "nomadic": "./scripts/nomadic-cli.ts"
+  },
+  "exports": {
+    "./worker": "./worker/src/index.ts",
+    "./schemas": "./worker/src/schemas.ts",
+    "./services/AgentModel": "./worker/src/services/AgentModel.ts",
+    "./services/Auth": "./worker/src/services/Auth.ts",
+    "./services/BlobStore": "./worker/src/services/BlobStore.ts",
+    "./services/ChatState": "./worker/src/services/ChatState.ts"
+  },
   "scripts": {
     "build:worker": "esbuild worker/src/index.ts --bundle --format=esm --target=es2022 --outfile=worker/dist/worker.js",
     "deploy": "bun run build:worker && alchemy deploy",
@@ -15,8 +26,6 @@
     "join": "bun run scripts/nomadic-join.ts",
     "nomadic": "bun run scripts/nomadic-cli.ts",
     "destroy": "alchemy destroy",
-    "verify": "bun run scripts/verify-cluster.ts",
-    "verify:failover": "bun run scripts/verify-cluster.ts --failover",
     "verify:immortal": "bun run scripts/verify-immortal-thread.ts",
     "verify:mesh": "bun run scripts/verify-mesh.ts",
     "typecheck": "tsc --noEmit"

@@ -2,8 +2,12 @@
 /**
  * Nomadic CLI — built with native `effect/cli` + `@effect/platform-bun`.
  *
- * Subcommands:
- *   bun run nomadic -- run [--machine @name] [--tag gpu] <command>
+ * Rex-inspired composable mesh primitives + encrypted per-account vault:
+ *   bun run nomadic -- run [--label tests] [--machine @macbook] [--tag gpu] [--detach] <command>
+ *   bun run nomadic -- wait <label-or-taskId>
+ *   bun run nomadic -- capture <label-or-taskId>
+ *   bun run nomadic -- send <label-or-taskId> <message>
+ *   bun run nomadic -- events [--follow]
  *   bun run nomadic -- vault set <account> <key> <value>
  *   bun run nomadic -- vault get <account> <key>
  */
@@ -54,65 +58,168 @@ async function decryptSecret(passphrase: string, envelopeJson: string): Promise<
   return new TextDecoder().decode(pt);
 }
 
+interface TaskSnapshot {
+  taskId: string;
+  label: string | null;
+  assignedMachine: string;
+  status: string;
+  programStatus: string;
+  chunks?: Array<{ stream: string; chunk: string }>;
+  result?: unknown;
+}
+
+const fetchTask = (ref: string) =>
+  Effect.tryPromise(async () => {
+    const r = await fetch(`${hub}/api/machines/tasks/${encodeURIComponent(ref)}`, {
+      headers: authHeaders(),
+    });
+    if (!r.ok) throw new Error(`Task lookup failed (${r.status}): ${await r.text()}`);
+    return (await r.json()) as TaskSnapshot;
+  });
+
+const waitForTask = (ref: string, streamOutput: boolean) =>
+  Effect.gen(function* () {
+    let printed = 0;
+    while (true) {
+      const task = yield* fetchTask(ref);
+      const chunks = task.chunks ?? [];
+      if (streamOutput) {
+        while (printed < chunks.length) {
+          process.stdout.write(chunks[printed++]!.chunk);
+        }
+      }
+      if (task.status === "completed" || task.status === "failed") {
+        if (streamOutput) {
+          yield* Console.log(`\n✓ ${task.label ?? task.taskId} [${task.programStatus}]`);
+        }
+        if (task.status === "failed") {
+          return yield* Effect.fail(new Error(`Task ${task.label ?? task.taskId} failed`));
+        }
+        return task;
+      }
+      yield* Effect.sleep("500 millis");
+    }
+  });
+
 const runCmd = Command.make(
   "run",
   {
+    label: Flag.String("label").pipe(Flag.optional),
     machine: Flag.String("machine").pipe(Flag.optional),
     tag: Flag.String("tag").pipe(Flag.optional),
+    detach: Flag.Boolean("detach").pipe(Flag.withDefault(false)),
     command: Argument.String("command"),
   },
-  ({ machine, tag, command }) =>
+  ({ label, machine, tag, detach, command }) =>
     Effect.gen(function* () {
-      const targetMachine = Option.getOrUndefined(machine);
-      const requiredTag = Option.getOrUndefined(tag);
-
       const dispatched = yield* Effect.tryPromise(async () => {
         const res = await fetch(`${hub}/api/machines/dispatch`, {
           method: "POST",
           headers: authHeaders(),
-          body: JSON.stringify({ targetMachine, requiredTag, command }),
+          body: JSON.stringify({
+            label: Option.getOrUndefined(label),
+            targetMachine: Option.getOrUndefined(machine),
+            requiredTag: Option.getOrUndefined(tag),
+            command,
+          }),
         });
         if (!res.ok) throw new Error(`Dispatch failed (${res.status}): ${await res.text()}`);
         return (await res.json()) as {
           taskId: string;
+          label: string | null;
           assignedMachine: string;
           fallbackUsed: boolean;
         };
       });
 
+      const ref = dispatched.label ?? dispatched.taskId;
       yield* Console.log(
-        `→ Dispatched ${dispatched.taskId} to @${dispatched.assignedMachine}${dispatched.fallbackUsed ? " (fallback)" : ""}: ${command}`,
+        `→ ${ref} (${dispatched.taskId}) on @${dispatched.assignedMachine}${dispatched.fallbackUsed ? " (fallback)" : ""}: ${command}`,
       );
+      if (detach) return;
+      yield* waitForTask(dispatched.taskId, true);
+    }),
+).pipe(Command.withDescription("Start a durable command on any machine in the mesh"));
 
-      let printed = 0;
-      while (true) {
-        const task = yield* Effect.tryPromise(async () => {
-          const r = await fetch(`${hub}/api/machines/tasks/${dispatched.taskId}`, {
-            headers: authHeaders(),
-          });
-          if (!r.ok) return null;
-          return (await r.json()) as {
-            status: string;
-            chunks?: Array<{ chunk: string }>;
-          };
-        });
-        if (task) {
-          const chunks = task.chunks ?? [];
-          while (printed < chunks.length) {
-            process.stdout.write(chunks[printed++]!.chunk);
-          }
-          if (task.status === "completed" || task.status === "failed") {
-            yield* Console.log(`\n✓ Task ${dispatched.taskId} ${task.status}`);
-            if (task.status === "failed") {
-              return yield* Effect.fail(new Error(`Task ${dispatched.taskId} failed`));
-            }
-            return;
-          }
-        }
-        yield* Effect.sleep("500 millis");
+const waitCmd = Command.make(
+  "wait",
+  { ref: Argument.String("ref") },
+  ({ ref }) =>
+    Effect.gen(function* () {
+      const task = yield* waitForTask(ref, false);
+      yield* Console.log(`${task.label ?? task.taskId}: ${task.programStatus}`);
+    }),
+).pipe(Command.withDescription("Block until a labeled task finishes and exit with its status"));
+
+const captureCmd = Command.make(
+  "capture",
+  { ref: Argument.String("ref") },
+  ({ ref }) =>
+    Effect.gen(function* () {
+      const task = yield* fetchTask(ref);
+      const output = (task.chunks ?? []).map((c) => c.chunk).join("");
+      if (output) {
+        process.stdout.write(output.endsWith("\n") ? output : `${output}\n`);
+      } else {
+        yield* Console.log(`(no output yet for ${task.label ?? task.taskId} [${task.programStatus}])`);
       }
     }),
-).pipe(Command.withDescription("Run a durable CLI command across the Nomadic mesh"));
+).pipe(Command.withDescription("Read back captured scrollback/output from a task"));
+
+const sendCmd = Command.make(
+  "send",
+  {
+    ref: Argument.String("ref"),
+    message: Argument.String("message"),
+  },
+  ({ ref, message }) =>
+    Effect.gen(function* () {
+      const res = yield* Effect.tryPromise(async () => {
+        const r = await fetch(`${hub}/api/machines/tasks/${encodeURIComponent(ref)}/send`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ message, sender: "cli" }),
+        });
+        if (!r.ok) throw new Error(`Send failed (${r.status}): ${await r.text()}`);
+        return (await r.json()) as { taskId: string; label: string | null };
+      });
+      yield* Console.log(`✓ Sent input to ${res.label ?? res.taskId}`);
+    }),
+).pipe(Command.withDescription("Send a follow-up message/input into a running session"));
+
+const eventsCmd = Command.make(
+  "events",
+  { follow: Flag.Boolean("follow").pipe(Flag.withDefault(false)) },
+  ({ follow }) =>
+    Effect.gen(function* () {
+      let cursor = 0;
+      while (true) {
+        const data = yield* Effect.tryPromise(async () => {
+          const r = await fetch(`${hub}/api/machines/events?after=${cursor}`, {
+            headers: authHeaders(),
+          });
+          if (!r.ok) throw new Error(`Events failed (${r.status}): ${await r.text()}`);
+          return (await r.json()) as {
+            events: Array<{
+              id: number;
+              kind: string;
+              taskId: string | null;
+              label: string | null;
+              payload: unknown;
+              createdAt: string;
+            }>;
+          };
+        });
+        for (const ev of data.events) {
+          cursor = Math.max(cursor, ev.id);
+          const tag = ev.label ?? ev.taskId ?? "mesh";
+          yield* Console.log(`${ev.createdAt.slice(11, 19)} ${tag} ${ev.kind} ${JSON.stringify(ev.payload)}`);
+        }
+        if (!follow) return;
+        yield* Effect.sleep("1 second");
+      }
+    }),
+).pipe(Command.withDescription("Stream mesh lifecycle events (working / waiting_on_you / done)"));
 
 const vaultSetCmd = Command.make(
   "set",
@@ -175,8 +282,8 @@ const vaultCmd = Command.make("vault").pipe(
 );
 
 const rootCmd = Command.make("nomadic").pipe(
-  Command.withDescription("Nomadic — cloud-agnostic Durable Objects CLI"),
-  Command.withSubcommands([runCmd, vaultCmd]),
+  Command.withDescription("Nomadic — cloud-agnostic Durable Objects & multi-machine CLI"),
+  Command.withSubcommands([runCmd, waitCmd, captureCmd, sendCmd, eventsCmd, vaultCmd]),
 );
 
 Command.run(rootCmd, { version: "1.0.0" }).pipe(

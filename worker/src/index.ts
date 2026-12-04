@@ -11,6 +11,8 @@ import {
   MachineDispatchInput,
   MachineRegisterInput,
   TaskChunkInput,
+  TaskSendInput,
+  TaskStatusInput,
   ThreadMessageInput,
 } from "./schemas.ts";
 import { makeLanguageModelLayer } from "./services/AgentModel.ts";
@@ -81,9 +83,6 @@ interface DurableObjectNamespace {
 
 interface ExecutionContext {
   exports: {
-    CounterDO: DurableObjectNamespace;
-    AgentSessionDO: DurableObjectNamespace;
-    LockDO: DurableObjectNamespace;
     TeleportAgentDO: DurableObjectNamespace;
     MachineRegistryDO: DurableObjectNamespace;
   };
@@ -476,162 +475,7 @@ export class TeleportAgentDO {
 }
 
 // ---------------------------------------------------------------------------
-// 2. CounterDO — Linearizable SQLite Counter & Cross-Node Routing Proof
-// ---------------------------------------------------------------------------
-export class CounterDO {
-  private state: DurableObjectState;
-  private initialized = false;
-
-  constructor(state: DurableObjectState) {
-    this.state = state;
-  }
-
-  private ensureSchema() {
-    if (this.initialized) return;
-    this.state.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS counter_state (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        total INTEGER NOT NULL DEFAULT 0
-      );
-      INSERT OR IGNORE INTO counter_state (id, total) VALUES (1, 0);
-    `);
-    this.initialized = true;
-  }
-
-  async fetch(request: Request): Promise<Response> {
-    this.ensureSchema();
-    const url = new URL(request.url);
-    const entryNode = request.headers.get("x-entry-node") ?? getProcessId();
-
-    if (request.method === "POST" && url.pathname.endsWith("/increment")) {
-      const body = (await request.json().catch(() => ({}))) as { delta?: number };
-      const delta = typeof body.delta === "number" && Number.isFinite(body.delta) ? Math.trunc(body.delta) : 1;
-      const row = this.state.storage.sql.exec(`SELECT total FROM counter_state WHERE id = 1`).one();
-      const total = Number(row.total) + delta;
-      this.state.storage.sql.exec(`UPDATE counter_state SET total = ? WHERE id = 1`, total);
-      return Response.json({
-        total,
-        delta,
-        entryNode,
-        leaderNode: getProcessId(),
-        forwarded: entryNode !== getProcessId(),
-      });
-    }
-
-    const row = this.state.storage.sql.exec(`SELECT total FROM counter_state WHERE id = 1`).one();
-    return Response.json({
-      total: Number(row.total),
-      entryNode,
-      leaderNode: getProcessId(),
-      forwarded: entryNode !== getProcessId(),
-    });
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 3. AgentSessionDO & 4. LockDO — Minimal Primitives
-// ---------------------------------------------------------------------------
-export class AgentSessionDO {
-  private state: DurableObjectState;
-  constructor(state: DurableObjectState) {
-    this.state = state;
-    this.state.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT, content TEXT, tool_name TEXT, leader_node TEXT, created_at TEXT
-      );
-      CREATE TABLE IF NOT EXISTS checkpoints (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, step TEXT, state_json TEXT, leader_node TEXT, created_at TEXT
-      );
-    `);
-  }
-  async alarm(): Promise<void> {
-    this.state.storage.sql.exec(
-      `INSERT INTO messages (role, content, tool_name, leader_node, created_at) VALUES ('system', ?, 'alarm', ?, ?)`,
-      `Alarm fired on ${getProcessId()}`,
-      getProcessId(),
-      new Date().toISOString(),
-    );
-  }
-  async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    if (request.method === "POST" && url.pathname.endsWith("/message")) {
-      const b = (await request.json().catch(() => ({}))) as { role?: string; content?: string };
-      this.state.storage.sql.exec(
-        `INSERT INTO messages (role, content, tool_name, leader_node, created_at) VALUES (?, ?, NULL, ?, ?)`,
-        b.role ?? "user",
-        b.content ?? "",
-        getProcessId(),
-        new Date().toISOString(),
-      );
-      return Response.json({ ok: true, leaderNode: getProcessId() });
-    }
-    if (request.method === "POST" && url.pathname.endsWith("/checkpoint")) {
-      const b = (await request.json().catch(() => ({}))) as { step?: string; state?: unknown };
-      this.state.storage.sql.exec(
-        `INSERT INTO checkpoints (step, state_json, leader_node, created_at) VALUES (?, ?, ?, ?)`,
-        b.step ?? "step",
-        JSON.stringify(b.state ?? {}),
-        getProcessId(),
-        new Date().toISOString(),
-      );
-      return Response.json({ ok: true, leaderNode: getProcessId() });
-    }
-    if (request.method === "POST" && url.pathname.endsWith("/schedule")) {
-      const b = (await request.json().catch(() => ({}))) as { delayMs?: number };
-      await this.state.storage.setAlarm(Date.now() + Math.max(500, Number(b.delayMs ?? 2000)));
-      return Response.json({ ok: true, leaderNode: getProcessId() });
-    }
-    return Response.json({
-      leaderNode: getProcessId(),
-      messages: this.state.storage.sql.exec(`SELECT * FROM messages ORDER BY id ASC`).toArray(),
-      checkpoints: this.state.storage.sql.exec(`SELECT * FROM checkpoints ORDER BY id ASC`).toArray(),
-    });
-  }
-}
-
-export class LockDO {
-  private state: DurableObjectState;
-  constructor(state: DurableObjectState) {
-    this.state = state;
-    this.state.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS lock_lease (
-        id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT, fencing_token INTEGER DEFAULT 0, expires_at INTEGER DEFAULT 0
-      );
-      INSERT OR IGNORE INTO lock_lease (id) VALUES (1);
-    `);
-  }
-  async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const now = Date.now();
-    if (request.method === "POST" && url.pathname.endsWith("/acquire")) {
-      const b = (await request.json().catch(() => ({}))) as { holder?: string; ttlMs?: number };
-      const holder = b.holder ?? "client";
-      const cur = this.state.storage.sql.exec(`SELECT holder, fencing_token, expires_at FROM lock_lease WHERE id = 1`).one();
-      if (cur.holder && cur.holder !== holder && Number(cur.expires_at) > now) {
-        return Response.json({ acquired: false, holder: cur.holder, leaderNode: getProcessId() }, { status: 409 });
-      }
-      const nextToken = Number(cur.fencing_token) + 1;
-      this.state.storage.sql.exec(
-        `UPDATE lock_lease SET holder = ?, fencing_token = ?, expires_at = ? WHERE id = 1`,
-        holder,
-        nextToken,
-        now + Math.max(1000, Number(b.ttlMs ?? 15_000)),
-      );
-      return Response.json({ acquired: true, holder, fencingToken: nextToken, leaderNode: getProcessId() });
-    }
-    if (request.method === "POST" && url.pathname.endsWith("/release")) {
-      this.state.storage.sql.exec(`UPDATE lock_lease SET holder = NULL, expires_at = 0 WHERE id = 1`);
-      return Response.json({ released: true, leaderNode: getProcessId() });
-    }
-    return Response.json({
-      lease: this.state.storage.sql.exec(`SELECT * FROM lock_lease WHERE id = 1`).one(),
-      leaderNode: getProcessId(),
-    });
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 5. MachineRegistryDO — Multi-Machine Agent Mesh (T3 Connect Style)
+// 2. MachineRegistryDO — Multi-Machine Agent Mesh (T3 Connect / Rex Style)
 // ---------------------------------------------------------------------------
 const HEARTBEAT_TTL_MS = 30_000;
 
@@ -657,6 +501,7 @@ export class MachineRegistryDO {
       );
       CREATE TABLE IF NOT EXISTS mesh_tasks (
         id TEXT PRIMARY KEY,
+        label TEXT,
         requested_target TEXT,
         required_tag TEXT,
         assigned_machine TEXT NOT NULL,
@@ -664,6 +509,7 @@ export class MachineRegistryDO {
         command TEXT NOT NULL,
         payload_json TEXT NOT NULL DEFAULT '{}',
         status TEXT NOT NULL DEFAULT 'queued',
+        program_status TEXT NOT NULL DEFAULT 'working',
         result_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -679,8 +525,45 @@ export class MachineRegistryDO {
         chunk TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS task_inbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mesh_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        task_id TEXT,
+        label TEXT,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
     this.initialized = true;
+  }
+
+  private resolveTask(ref: string): Record<string, unknown> | undefined {
+    const byId = this.state.storage.sql
+      .exec(`SELECT * FROM mesh_tasks WHERE id = ?`, ref)
+      .toArray();
+    if (byId[0]) return byId[0];
+    const byLabel = this.state.storage.sql
+      .exec(`SELECT * FROM mesh_tasks WHERE label = ? ORDER BY created_at DESC LIMIT 1`, ref)
+      .toArray();
+    return byLabel[0];
+  }
+
+  private emitEvent(kind: string, taskId: string | null, label: string | null, payload: Record<string, unknown>) {
+    this.state.storage.sql.exec(
+      `INSERT INTO mesh_events (kind, task_id, label, payload_json, created_at) VALUES (?, ?, ?, ?, ?)`,
+      kind,
+      taskId,
+      label,
+      JSON.stringify(payload),
+      new Date().toISOString(),
+    );
   }
 
   private listMachines(now: number) {
@@ -797,11 +680,13 @@ export class MachineRegistryDO {
       }
 
       const taskId = `task-${crypto.randomUUID().slice(0, 8)}`;
+      const label = b.label?.trim() || null;
       const iso = new Date(now).toISOString();
       this.state.storage.sql.exec(
-        `INSERT INTO mesh_tasks (id, requested_target, required_tag, assigned_machine, fallback_used, command, payload_json, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+        `INSERT INTO mesh_tasks (id, label, requested_target, required_tag, assigned_machine, fallback_used, command, payload_json, status, program_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'working', ?, ?)`,
         taskId,
+        label,
         requested ?? null,
         b.requiredTag ?? null,
         chosen.machineId,
@@ -811,13 +696,20 @@ export class MachineRegistryDO {
         iso,
         iso,
       );
+      this.emitEvent("program.status_changed", taskId, label, {
+        state: "working",
+        assignedMachine: chosen.machineId,
+        command: b.command,
+      });
 
       return Response.json({
         ok: true,
         taskId,
+        label,
         assignedMachine: chosen.machineId,
         assignedTier: chosen.tier,
         fallbackUsed,
+        programStatus: "working",
         entryNode,
         leaderNode: getProcessId(),
         forwarded: entryNode !== getProcessId(),
@@ -863,10 +755,53 @@ export class MachineRegistryDO {
       });
     }
 
-    // POST /api/machines/tasks/:taskId/chunk — append live streamed stdout/stderr chunk
+    // POST /api/machines/tasks/:ref/send — inject input into a running session/task (like `rex send`)
+    if (request.method === "POST" && url.pathname.endsWith("/send")) {
+      const parts = url.pathname.split("/").filter(Boolean);
+      const ref = decodeURIComponent(parts[3] ?? "");
+      const task = this.resolveTask(ref);
+      if (!task) return Response.json({ error: "Task not found", ref }, { status: 404 });
+      const b = Schema.decodeUnknownSync(TaskSendInput)(await request.json().catch(() => null));
+      this.state.storage.sql.exec(
+        `INSERT INTO task_inbox (task_id, sender, message, created_at) VALUES (?, ?, ?, ?)`,
+        String(task.id),
+        b.sender ?? "cli",
+        b.message,
+        new Date(now).toISOString(),
+      );
+      this.emitEvent("task.input_sent", String(task.id), task.label ? String(task.label) : null, {
+        sender: b.sender ?? "cli",
+        message: b.message,
+      });
+      return Response.json({ ok: true, taskId: String(task.id), label: task.label ?? null, leaderNode: getProcessId() });
+    }
+
+    // POST /api/machines/tasks/:ref/status — update native program status (working | waiting_on_you | done | failed)
+    if (request.method === "POST" && url.pathname.endsWith("/status")) {
+      const parts = url.pathname.split("/").filter(Boolean);
+      const ref = decodeURIComponent(parts[3] ?? "");
+      const task = this.resolveTask(ref);
+      if (!task) return Response.json({ error: "Task not found", ref }, { status: 404 });
+      const b = Schema.decodeUnknownSync(TaskStatusInput)(await request.json().catch(() => null));
+      this.state.storage.sql.exec(
+        `UPDATE mesh_tasks SET program_status = ?, updated_at = ? WHERE id = ?`,
+        b.programStatus,
+        new Date(now).toISOString(),
+        String(task.id),
+      );
+      this.emitEvent("program.status_changed", String(task.id), task.label ? String(task.label) : null, {
+        state: b.programStatus,
+        note: b.note ?? null,
+      });
+      return Response.json({ ok: true, taskId: String(task.id), programStatus: b.programStatus });
+    }
+
+    // POST /api/machines/tasks/:ref/chunk — append live streamed stdout/stderr chunk
     if (request.method === "POST" && url.pathname.endsWith("/chunk")) {
       const parts = url.pathname.split("/").filter(Boolean);
-      const taskId = decodeURIComponent(parts[3] ?? "");
+      const ref = decodeURIComponent(parts[3] ?? "");
+      const task = this.resolveTask(ref);
+      const taskId = task ? String(task.id) : ref;
       const raw = await request.json().catch(() => null);
       const b = Schema.decodeUnknownSync(TaskChunkInput)(raw);
       this.state.storage.sql.exec(
@@ -879,44 +814,73 @@ export class MachineRegistryDO {
       return Response.json({ ok: true, taskId, leaderNode: getProcessId() });
     }
 
-    // POST /api/machines/tasks/:taskId/complete — sidecar reports output
+    // POST /api/machines/tasks/:ref/complete — sidecar reports output
     if (request.method === "POST" && url.pathname.endsWith("/complete")) {
       const parts = url.pathname.split("/").filter(Boolean);
-      const taskId = decodeURIComponent(parts[3] ?? "");
+      const ref = decodeURIComponent(parts[3] ?? "");
+      const task = this.resolveTask(ref);
+      const taskId = task ? String(task.id) : ref;
       const b = (await request.json().catch(() => ({}))) as {
         status?: "completed" | "failed";
         output?: unknown;
       };
+      const finalStatus = b.status ?? "completed";
+      const programStatus = finalStatus === "completed" ? "done" : "failed";
       this.state.storage.sql.exec(
-        `UPDATE mesh_tasks SET status = ?, result_json = ?, updated_at = ? WHERE id = ?`,
-        b.status ?? "completed",
+        `UPDATE mesh_tasks SET status = ?, program_status = ?, result_json = ?, updated_at = ? WHERE id = ?`,
+        finalStatus,
+        programStatus,
         JSON.stringify(b.output ?? {}),
         new Date(now).toISOString(),
         taskId,
       );
-      return Response.json({ ok: true, taskId, leaderNode: getProcessId() });
+      this.emitEvent("program.status_changed", taskId, task?.label ? String(task.label) : null, {
+        state: programStatus,
+      });
+      return Response.json({ ok: true, taskId, programStatus, leaderNode: getProcessId() });
     }
 
-    // GET /api/machines/tasks/:taskId — inspect task state from any node
+    // GET /api/machines/events?after=<id> — streamable mesh events (like `rex events`)
+    if (request.method === "GET" && url.pathname.endsWith("/events")) {
+      const after = Number(url.searchParams.get("after") ?? "0");
+      const events = this.state.storage.sql
+        .exec(`SELECT id, kind, task_id, label, payload_json, created_at FROM mesh_events WHERE id > ? ORDER BY id ASC LIMIT 100`, after)
+        .toArray()
+        .map((e) => ({
+          id: Number(e.id),
+          kind: String(e.kind),
+          taskId: e.task_id ? String(e.task_id) : null,
+          label: e.label ? String(e.label) : null,
+          payload: JSON.parse(String(e.payload_json)),
+          createdAt: String(e.created_at),
+        }));
+      return Response.json({ events, leaderNode: getProcessId() });
+    }
+
+    // GET /api/machines/tasks/:ref — inspect task state by ID or label
     if (request.method === "GET" && url.pathname.startsWith("/api/machines/tasks/")) {
-      const taskId = decodeURIComponent(url.pathname.slice("/api/machines/tasks/".length));
-      const rows = this.state.storage.sql
-        .exec(`SELECT * FROM mesh_tasks WHERE id = ?`, taskId)
-        .toArray();
-      const row = rows[0];
-      if (!row) return Response.json({ error: "Task not found" }, { status: 404 });
+      const ref = decodeURIComponent(url.pathname.slice("/api/machines/tasks/".length));
+      const row = this.resolveTask(ref);
+      if (!row) return Response.json({ error: "Task not found", ref }, { status: 404 });
+      const taskId = String(row.id);
       const chunks = this.state.storage.sql
         .exec(`SELECT stream, chunk, created_at FROM task_chunks WHERE task_id = ? ORDER BY id ASC`, taskId)
         .toArray();
+      const inbox = this.state.storage.sql
+        .exec(`SELECT id, sender, message, created_at FROM task_inbox WHERE task_id = ? ORDER BY id ASC`, taskId)
+        .toArray();
       return Response.json({
-        taskId: String(row.id),
+        taskId,
+        label: row.label ?? null,
         requestedTarget: row.requested_target,
         requiredTag: row.required_tag,
         assignedMachine: String(row.assigned_machine),
         fallbackUsed: Boolean(row.fallback_used),
         command: String(row.command),
         status: String(row.status),
+        programStatus: String(row.program_status),
         chunks,
+        inbox,
         result: row.result_json ? JSON.parse(String(row.result_json)) : null,
         leaderNode: getProcessId(),
       });
@@ -974,11 +938,15 @@ export default {
           "GET  /api/threads/:threadId/artifacts/:name",
           "GET  /api/machines                     (multi-machine mesh)",
           "POST /api/machines/register",
+          "POST /api/machines/pair",
           "POST /api/machines/dispatch",
           "POST /api/machines/:id/poll",
-          "POST /api/machines/tasks/:taskId/complete",
-          "POST /api/counter/:name/increment",
-          "POST /api/lock/:resource/acquire",
+          "GET  /api/machines/events",
+          "GET  /api/machines/tasks/:ref",
+          "POST /api/machines/tasks/:ref/send",
+          "POST /api/machines/tasks/:ref/status",
+          "POST /api/machines/tasks/:ref/chunk",
+          "POST /api/machines/tasks/:ref/complete",
         ],
       });
     }
@@ -1053,21 +1021,6 @@ export default {
     if (segments[0] === "api" && segments[1] === "machines") {
       const id = ctx.exports.MachineRegistryDO.idFromName("global-mesh");
       return ctx.exports.MachineRegistryDO.get(id).fetch(forward(request, env));
-    }
-
-    if (segments[0] === "api" && segments[1] === "counter" && segments[2]) {
-      const id = ctx.exports.CounterDO.idFromName(decodeURIComponent(segments[2]));
-      return ctx.exports.CounterDO.get(id).fetch(forward(request, env));
-    }
-
-    if (segments[0] === "api" && segments[1] === "agent" && segments[2]) {
-      const id = ctx.exports.AgentSessionDO.idFromName(decodeURIComponent(segments[2]));
-      return ctx.exports.AgentSessionDO.get(id).fetch(forward(request, env));
-    }
-
-    if (segments[0] === "api" && segments[1] === "lock" && segments[2]) {
-      const id = ctx.exports.LockDO.idFromName(decodeURIComponent(segments[2]));
-      return ctx.exports.LockDO.get(id).fetch(forward(request, env));
     }
 
     return Response.json({ error: "Not Found" }, { status: 404 });

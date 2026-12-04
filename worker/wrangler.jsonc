@@ -4,9 +4,6 @@
   "compatibility_date": "2026-01-01",
   "no_bundle": true,
   "exports": {
-    "CounterDO": { "type": "durable-object", "storage": "sqlite" },
-    "AgentSessionDO": { "type": "durable-object", "storage": "sqlite" },
-    "LockDO": { "type": "durable-object", "storage": "sqlite" },
     "TeleportAgentDO": { "type": "durable-object", "storage": "sqlite" },
     "MachineRegistryDO": { "type": "durable-object", "storage": "sqlite" }
   },
