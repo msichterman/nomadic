@@ -1,15 +1,14 @@
 #!/usr/bin/env bun
 /**
- * Nomadic Machine Sidecar (`bun run join`) — T3-Connect-style local agent node.
+ * Nomadic Machine Sidecar (`bun run join`) — T3-Connect-style local executor node.
  *
- * Run this on any computer (MacBook, Linux GPU rig, home Mac Mini, cloud VM) to
- * join a Nomadic workerd mesh over localhost or Tailscale:
+ * Joins any computer to a Nomadic mesh, supports one-time `--pair <code>` tokens,
+ * and streams live stdout/stderr chunks back to `MachineRegistryDO`.
  *
- *   bun run join -- --name macbook --tags macos,local,repo --hub http://localhost:8781
- *   bun run join -- --name gpu-rig --tags linux,gpu,ollama --hub http://100.64.0.10:8787
+ *   bun run join -- --name macbook --tags macos,local,repo --hub http://localhost:8780
+ *   bun run join -- --name gpu-rig --tags linux,gpu --pair pair-12345678 --allow-exec
  */
 
-import { execSync } from "node:child_process";
 import os from "node:os";
 
 function getArg(flag: string, fallback: string): string {
@@ -25,46 +24,95 @@ const tags = getArg("--tags", `${os.platform()},${os.arch()}`)
   .map((t) => t.trim())
   .filter(Boolean);
 const hub = getArg("--hub", process.env.NOMADIC_HUB ?? "http://localhost:8780");
+const pairingCode = getArg("--pair", "");
+const token = process.env.NOMADIC_TOKEN ?? "";
 const allowExec = process.argv.includes("--allow-exec");
 
-async function register(offline = false) {
-  await fetch(`${hub}/api/machines/register`, {
+function authHeaders(): Record<string, string> {
+  const h: Record<string, string> = { "content-type": "application/json" };
+  if (token) h.authorization = `Bearer ${token}`;
+  return h;
+}
+
+async function register(offline = false, usePairing = false) {
+  const res = await fetch(`${hub}/api/machines/register`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: authHeaders(),
     body: JSON.stringify({
       machineId,
       name,
       tier,
       tags,
       endpoint: `${os.hostname()} (${os.platform()}/${os.arch()})`,
+      pairingCode: usePairing && pairingCode ? pairingCode : undefined,
       offline,
     }),
   });
+  if (!res.ok) {
+    throw new Error(`Register failed (${res.status}): ${await res.text()}`);
+  }
+}
+
+async function sendChunk(taskId: string, stream: "stdout" | "stderr", chunk: string) {
+  await fetch(`${hub}/api/machines/tasks/${taskId}/chunk`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ stream, chunk }),
+  }).catch(() => {});
 }
 
 async function runTask(task: { taskId: string; command: string; payload: unknown }) {
-  console.log(`[${machineId}] Executing task ${task.taskId}: ${task.command}`);
+  console.log(`[${machineId}] Executing ${task.taskId}: ${task.command}`);
   try {
-    let stdout = "";
+    let fullOutput = "";
     if (allowExec) {
-      stdout = execSync(task.command, { encoding: "utf8", timeout: 15_000 }).trim();
+      const proc = Bun.spawn(["/bin/sh", "-c", task.command], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const decoder = new TextDecoder();
+      const pump = async (
+        reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> },
+        stream: "stdout" | "stderr",
+      ) => {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const text = decoder.decode(value, { stream: true });
+          fullOutput += text;
+          await sendChunk(task.taskId, stream, text);
+        }
+      };
+      await Promise.all([
+        pump(proc.stdout.getReader(), "stdout"),
+        pump(proc.stderr.getReader(), "stderr"),
+      ]);
+      const exitCode = await proc.exited;
+      await fetch(`${hub}/api/machines/tasks/${task.taskId}/complete`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          status: exitCode === 0 ? "completed" : "failed",
+          output: { host: os.hostname(), machineId, exitCode, stdout: fullOutput.trim() },
+        }),
+      });
     } else {
-      // Safe dry-run mode unless --allow-exec is explicitly passed
-      stdout = `[dry-run on ${machineId} (${os.platform()}/${os.arch()})] would execute: ${task.command}`;
+      const msg = `[dry-run on ${machineId} (${os.platform()}/${os.arch()})] would execute: ${task.command}`;
+      await sendChunk(task.taskId, "stdout", msg + "\n");
+      await fetch(`${hub}/api/machines/tasks/${task.taskId}/complete`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          status: "completed",
+          output: { host: os.hostname(), machineId, stdout: msg },
+        }),
+      });
     }
-    await fetch(`${hub}/api/machines/tasks/${task.taskId}/complete`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        status: "completed",
-        output: { host: os.hostname(), machineId, stdout },
-      }),
-    });
     console.log(`[${machineId}] ✓ Completed ${task.taskId}`);
   } catch (err) {
     await fetch(`${hub}/api/machines/tasks/${task.taskId}/complete`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(),
       body: JSON.stringify({
         status: "failed",
         output: { host: os.hostname(), machineId, error: String(err) },
@@ -75,7 +123,7 @@ async function runTask(task: { taskId: string; command: string; payload: unknown
 }
 
 async function main() {
-  await register(false);
+  await register(false, true);
   console.log(`✓ Joined Nomadic mesh at ${hub} as @${machineId} [tier=${tier}, tags=${tags.join(",")}]`);
   console.log(`  Mode: ${allowExec ? "LIVE shell execution (--allow-exec)" : "safe dry-run (pass --allow-exec to run commands)"}`);
 
@@ -89,6 +137,7 @@ async function main() {
     try {
       const r = await fetch(`${hub}/api/machines/${encodeURIComponent(machineId)}/poll`, {
         method: "POST",
+        headers: authHeaders(),
       });
       if (r.ok) {
         const data = (await r.json()) as {
@@ -102,7 +151,7 @@ async function main() {
     } catch {
       // Hub temporarily unreachable during failover — keep retrying
     }
-    await Bun.sleep(1500);
+    await Bun.sleep(1000);
   }
 }
 

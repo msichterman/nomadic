@@ -3,6 +3,9 @@
 // and `files-sdk` (Effect BlobStore -> cloud-agnostic object storage for artifacts).
 
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { AgentModel, makeAgentModelLayer, type ChatTurn } from "./services/AgentModel.ts";
+import { verifyBearerToken, verifyHmacSha256 } from "./services/Auth.ts";
 import { BlobStore, makeBlobStoreLayer } from "./services/BlobStore.ts";
 import { DurableObjectChatStateAdapter, type SqlStorageLike } from "./services/ChatState.ts";
 
@@ -25,6 +28,18 @@ function getProcessStartedAt(): string {
 interface Env {
   NODE_ROLE?: string; // "laptop" | "cloud"
   CLOUD_TARGET?: string;
+  // Security & webhook verification
+  NOMADIC_TOKEN?: string;
+  WEBHOOK_SECRET?: string;
+  // Optional tier-aware LLM config
+  LOCAL_MODEL_URL?: string;
+  LOCAL_MODEL_NAME?: string;
+  CLOUD_MODEL_URL?: string;
+  CLOUD_MODEL_NAME?: string;
+  CLOUD_API_KEY?: string;
+  // Optional outbound Chat SDK / Slack reply delivery
+  SLACK_BOT_TOKEN?: string;
+  CHAT_REPLY_WEBHOOK_URL?: string;
   // workerd cluster-backed R2 bucket binding (wrapped by files-sdk/r2)
   ARTIFACTS?: unknown;
   // Optional external S3-compatible endpoint (wrapped by files-sdk/s3-fetch)
@@ -131,6 +146,38 @@ export class TeleportAgentDO {
     });
   }
 
+  private servicesLayer() {
+    return Layer.mergeAll(
+      this.blobLayer(),
+      makeAgentModelLayer({
+        localModelUrl: this.env?.LOCAL_MODEL_URL,
+        localModelName: this.env?.LOCAL_MODEL_NAME,
+        cloudModelUrl: this.env?.CLOUD_MODEL_URL,
+        cloudModelName: this.env?.CLOUD_MODEL_NAME,
+        cloudApiKey: this.env?.CLOUD_API_KEY,
+      }),
+    );
+  }
+
+  private async postChatReply(channel: string | undefined, threadTs: string | undefined, text: string) {
+    if (this.env?.SLACK_BOT_TOKEN && channel) {
+      await fetch("https://slack.com/api/chat.postMessage", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${this.env.SLACK_BOT_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ channel, thread_ts: threadTs, text }),
+      }).catch(() => {});
+    } else if (this.env?.CHAT_REPLY_WEBHOOK_URL) {
+      await fetch(this.env.CHAT_REPLY_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ channel, threadTs, text }),
+      }).catch(() => {});
+    }
+  }
+
   private broadcast(payload: Record<string, unknown>) {
     const msg = JSON.stringify({ ...payload, ts: new Date().toISOString() });
     for (const ws of this.state.getWebSockets()) {
@@ -229,6 +276,8 @@ export class TeleportAgentDO {
       const body = (await request.json().catch(() => ({}))) as {
         sender?: string;
         text?: string;
+        channel?: string;
+        threadTs?: string;
         attachment?: { name: string; content: string; contentType?: string };
       };
       const sender = body.sender ?? "user";
@@ -266,14 +315,26 @@ export class TeleportAgentDO {
           now,
         );
 
-        const countRow = self.state.storage.sql
-          .exec(`SELECT COUNT(*) AS cnt FROM thread_messages WHERE role = 'user'`)
-          .one();
-        const turnCount = Number(countRow.cnt);
+        const rows = self.state.storage.sql
+          .exec(`SELECT role, text FROM thread_messages ORDER BY id ASC LIMIT 30`)
+          .toArray();
+        const history: ChatTurn[] = rows.map((r) => ({
+          role: r.role === "assistant" ? "assistant" : "user",
+          content: String(r.text),
+        }));
+        const turnCount = history.filter((m) => m.role === "user").length;
 
-        const replyText = teleported
-          ? `[${tier.toUpperCase()} ${getProcessId()} · teleported] Resumed ${platform} thread "${threadKey}" (turn #${turnCount}): "${text}"`
-          : `[${tier.toUpperCase()} ${getProcessId()}] Handled ${platform} thread "${threadKey}" (turn #${turnCount}): "${text}"`;
+        // Tier-aware Effect AgentModel (local Ollama on laptop -> cloud model on failover)
+        const model = yield* AgentModel;
+        const generated = yield* model.generate({
+          tier,
+          threadId: threadKey,
+          platform,
+          leaderNode: getProcessId(),
+          teleported,
+          history,
+        });
+        const replyText = generated.text;
 
         self.state.storage.sql.exec(
           `INSERT INTO thread_messages (role, sender, text, tier, leader_node, artifact_key, created_at)
@@ -286,6 +347,8 @@ export class TeleportAgentDO {
           new Date().toISOString(),
         );
 
+        yield* Effect.promise(() => self.postChatReply(body.channel, body.threadTs, replyText));
+
         self.broadcast({
           type: "message",
           threadId: threadKey,
@@ -293,6 +356,8 @@ export class TeleportAgentDO {
           tier,
           leaderNode: getProcessId(),
           teleported,
+          model: generated.model,
+          provider: generated.provider,
           userText: text,
           replyText,
           artifactKey,
@@ -310,11 +375,13 @@ export class TeleportAgentDO {
           leaderNode: getProcessId(),
           forwarded: entryNode !== getProcessId(),
           turnCount,
+          model: generated.model,
+          provider: generated.provider,
           reply: replyText,
           artifactKey,
           teleportCount: Number(meta.teleport_count),
         };
-      }).pipe(Effect.provide(this.blobLayer()));
+      }).pipe(Effect.provide(this.servicesLayer()));
 
       const result = await Effect.runPromise(program);
       return Response.json(result);
@@ -586,6 +653,17 @@ export class MachineRegistryDO {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS pairing_codes (
+        code TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS task_chunks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        stream TEXT NOT NULL,
+        chunk TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
     this.initialized = true;
   }
@@ -616,6 +694,23 @@ export class MachineRegistryDO {
     const now = Date.now();
     const entryNode = request.headers.get("x-entry-node") ?? getProcessId();
 
+    // POST /api/machines/pair — mint a 1-time 10-minute pairing code for a new computer
+    if (request.method === "POST" && url.pathname.endsWith("/pair")) {
+      const code = `pair-${crypto.randomUUID().slice(0, 8)}`;
+      const expiresAt = now + 10 * 60_000;
+      this.state.storage.sql.exec(
+        `INSERT INTO pairing_codes (code, expires_at) VALUES (?, ?)`,
+        code,
+        expiresAt,
+      );
+      return Response.json({
+        ok: true,
+        pairingCode: code,
+        expiresAt: new Date(expiresAt).toISOString(),
+        leaderNode: getProcessId(),
+      });
+    }
+
     // POST /api/machines/register — join or heartbeat a computer into the mesh
     if (request.method === "POST" && url.pathname.endsWith("/register")) {
       const b = (await request.json().catch(() => ({}))) as {
@@ -624,8 +719,18 @@ export class MachineRegistryDO {
         tier?: string;
         endpoint?: string;
         tags?: string[];
+        pairingCode?: string;
         offline?: boolean;
       };
+      if (b.pairingCode) {
+        const found = this.state.storage.sql
+          .exec(`SELECT code, expires_at FROM pairing_codes WHERE code = ?`, b.pairingCode)
+          .toArray();
+        if (!found[0] || Number(found[0].expires_at) < now) {
+          return Response.json({ error: "Invalid or expired pairing code" }, { status: 401 });
+        }
+        this.state.storage.sql.exec(`DELETE FROM pairing_codes WHERE code = ?`, b.pairingCode);
+      }
       const machineId = (b.machineId ?? b.name ?? `machine-${crypto.randomUUID().slice(0, 6)}`).toLowerCase();
       const name = b.name ?? machineId;
       const heartbeat = b.offline ? 0 : now;
@@ -752,6 +857,21 @@ export class MachineRegistryDO {
       });
     }
 
+    // POST /api/machines/tasks/:taskId/chunk — append live streamed stdout/stderr chunk
+    if (request.method === "POST" && url.pathname.endsWith("/chunk")) {
+      const parts = url.pathname.split("/").filter(Boolean);
+      const taskId = decodeURIComponent(parts[3] ?? "");
+      const b = (await request.json().catch(() => ({}))) as { stream?: string; chunk?: string };
+      this.state.storage.sql.exec(
+        `INSERT INTO task_chunks (task_id, stream, chunk, created_at) VALUES (?, ?, ?, ?)`,
+        taskId,
+        b.stream ?? "stdout",
+        b.chunk ?? "",
+        new Date(now).toISOString(),
+      );
+      return Response.json({ ok: true, taskId, leaderNode: getProcessId() });
+    }
+
     // POST /api/machines/tasks/:taskId/complete — sidecar reports output
     if (request.method === "POST" && url.pathname.endsWith("/complete")) {
       const parts = url.pathname.split("/").filter(Boolean);
@@ -778,6 +898,9 @@ export class MachineRegistryDO {
         .toArray();
       const row = rows[0];
       if (!row) return Response.json({ error: "Task not found" }, { status: 404 });
+      const chunks = this.state.storage.sql
+        .exec(`SELECT stream, chunk, created_at FROM task_chunks WHERE task_id = ? ORDER BY id ASC`, taskId)
+        .toArray();
       return Response.json({
         taskId: String(row.id),
         requestedTarget: row.requested_target,
@@ -786,6 +909,7 @@ export class MachineRegistryDO {
         fallbackUsed: Boolean(row.fallback_used),
         command: String(row.command),
         status: String(row.status),
+        chunks,
         result: row.result_json ? JSON.parse(String(row.result_json)) : null,
         leaderNode: getProcessId(),
       });
@@ -855,13 +979,40 @@ export default {
     // Universal headless `chat` SDK webhook: POST /api/chat/:platform/webhook
     if (segments[0] === "api" && segments[1] === "chat" && segments[2] && segments[3] === "webhook") {
       const platform = decodeURIComponent(segments[2]);
-      const payload = (await request.json().catch(() => ({}))) as {
+      const rawBody = await request.text();
+
+      // Verify HMAC-SHA256 webhook signature when WEBHOOK_SECRET is configured
+      if (env?.WEBHOOK_SECRET) {
+        const slackSig = request.headers.get("x-slack-signature");
+        const slackTs = request.headers.get("x-slack-request-timestamp") ?? "";
+        const genericSig = request.headers.get("x-nomadic-signature");
+        const valid = slackSig
+          ? await verifyHmacSha256(env.WEBHOOK_SECRET, `v0:${slackTs}:${rawBody}`, slackSig)
+          : genericSig
+            ? await verifyHmacSha256(env.WEBHOOK_SECRET, rawBody, genericSig)
+            : false;
+        if (!valid) {
+          return Response.json({ error: "Invalid webhook signature" }, { status: 401 });
+        }
+      }
+
+      const payload = (JSON.parse(rawBody || "{}") ?? {}) as {
+        type?: string;
+        challenge?: string;
         threadId?: string;
+        channel?: string;
+        threadTs?: string;
         sender?: string;
         text?: string;
         attachment?: { name: string; content: string; contentType?: string };
       };
-      const threadId = payload.threadId ?? "default";
+
+      // Slack Events API URL verification handshake
+      if (payload.type === "url_verification" && payload.challenge) {
+        return Response.json({ challenge: payload.challenge });
+      }
+
+      const threadId = payload.threadId ?? payload.threadTs ?? "default";
       const doId = ctx.exports.TeleportAgentDO.idFromName(`${platform}:${threadId}`);
       const rewritten = new Request(new URL(`/api/threads/${encodeURIComponent(threadId)}/messages`, url.origin).toString(), {
         method: "POST",
@@ -875,6 +1026,11 @@ export default {
         body: JSON.stringify(payload),
       });
       return ctx.exports.TeleportAgentDO.get(doId).fetch(rewritten);
+    }
+
+    // Bearer token check for all authenticated /api/* routes when NOMADIC_TOKEN is configured
+    if (!verifyBearerToken(request, env?.NOMADIC_TOKEN)) {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     // Direct thread API: /api/threads/:threadId[/messages|/artifacts|/ws]

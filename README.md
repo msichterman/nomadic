@@ -78,14 +78,23 @@ bun run verify:immortal
 bun run verify:mesh
 ```
 
-### 3. Join Any Computer as a Local Agent Node (T3 Connect Style)
+### 3. Join Any Computer & Run Durable CLI Commands (`nomadic <cmd>`)
 
 ```bash
-# On your MacBook:
-bun run join -- --name macbook --tags macos,local,repo --hub http://localhost:8780
+# Start a native Tailscale + R2/S3 workerd node on your MacBook:
+bun run up
 
-# On your Linux GPU box (e.g. over Tailscale):
-bun run join -- --name gpu-rig --tags linux,gpu,ollama --hub http://100.64.0.10:8787
+# Join any computer as a local executor node (with optional 1-time --pair code):
+bun run join -- --name macbook --tags macos,local,repo --hub http://localhost:8780 --allow-exec
+
+# Run durable CLI tools across your mesh with live streamed stdout:
+bun run nomadic -- pnpm dev
+bun run nomadic -- --machine @macbook claude "fix failing tests"
+bun run nomadic -- --tag gpu ollama run qwen3 "summarize diff"
+
+# Share AES-256-GCM encrypted per-account logins in files-sdk object storage:
+NOMADIC_VAULT_KEY=my-secret bun run nomadic -- vault set personal github_token ghp_xxx
+NOMADIC_VAULT_KEY=my-secret bun run nomadic -- vault get personal github_token
 ```
 
 ### 4. Optional: Start the Connect Relay
@@ -135,10 +144,14 @@ Swap `TARGET` to deploy the exact same headless Durable Objects Worker anywhere:
 │   └── src/
 │       ├── index.ts                   # Headless Effect Worker + TeleportAgentDO
 │       └── services/
+│           ├── AgentModel.ts          # Tier-aware Effect LLM Layer (local Ollama -> cloud)
+│           ├── Auth.ts                # Bearer token + HMAC-SHA256 webhook verification
 │           ├── BlobStore.ts           # Effect BlobStore Layer powered by files-sdk
 │           └── ChatState.ts           # Durable Object SQLite StateAdapter for chat SDK
 └── scripts/
-    ├── nomadic-join.ts                # T3-Connect-style local machine sidecar CLI
+    ├── nomadic-cli.ts                 # Durable CLI Executor (`nomadic pnpm dev`) + AES-GCM Vault
+    ├── nomadic-up.ts                  # Tailscale + R2/S3 native workerd node launcher
+    ├── nomadic-join.ts                # Local machine sidecar with pairing & live stdout streaming
     ├── verify-mesh.ts                 # Multi-machine registration, GPU routing & fallback test
     ├── verify-immortal-thread.ts      # Live chat SDK + files-sdk + laptop-close verification
     └── verify-cluster.ts              # Multi-node routing, alarms, mutex & crash failover test

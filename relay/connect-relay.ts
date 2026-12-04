@@ -1,13 +1,10 @@
 #!/usr/bin/env bun
 /**
- * T3-Code-Connect-style front-door relay for Nomadic.
+ * Nomadic Connect Relay (T3-Code-Connect style) — HTTP + WebSocket proxy.
  *
- * Exposes one permanent local/public entry point (default http://localhost:8780):
- *  - Automatically routes to the LAPTOP workerd node (workerd-1, :8781) while
- *    its /ready probe is healthy (free local compute + local tools).
- *  - The instant you "close your laptop" (workerd-1 stops), transparently
- *    routes traffic to the CLOUD STANDBY workerd nodes (:8782, :8783), which
- *    claim the Durable Object lease from the shared bucket and keep going.
+ * Exposes one permanent entry point (default http://localhost:8780):
+ *  - Routes HTTP & WebSockets to LAPTOP (workerd-1, :8781) while healthy.
+ *  - Automatically fails over to CLOUD STANDBY (:8782, :8783) when laptop closes.
  */
 
 const PORT = Number(process.env.RELAY_PORT ?? "8780");
@@ -51,9 +48,14 @@ async function pickTarget() {
   return CLOUD_NODES[0]!;
 }
 
-const server = Bun.serve({
+interface WsData {
+  upstreamUrl: string;
+  upstream?: WebSocket;
+}
+
+const server = Bun.serve<WsData>({
   port: PORT,
-  async fetch(req) {
+  async fetch(req, srv) {
     const url = new URL(req.url);
 
     if (url.pathname === "/_connect/status") {
@@ -69,6 +71,16 @@ const server = Bun.serve({
     }
 
     const target = await pickTarget();
+
+    // Native WebSocket proxying to active tier
+    if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      const upstreamWsUrl = new URL(url.pathname + url.search, target.http.replace(/^http/, "ws")).toString();
+      if (srv.upgrade(req, { data: { upstreamUrl: upstreamWsUrl } })) {
+        return undefined;
+      }
+      return new Response("WebSocket upgrade failed", { status: 400 });
+    }
+
     const upstreamUrl = new URL(url.pathname + url.search, target.http);
     const headers = new Headers(req.headers);
     headers.set("x-compute-tier", target.tier);
@@ -95,8 +107,34 @@ const server = Bun.serve({
       );
     }
   },
+  websocket: {
+    open(ws) {
+      const upstream = new WebSocket(ws.data.upstreamUrl);
+      ws.data.upstream = upstream;
+      upstream.onmessage = (ev) => {
+        try {
+          ws.send(typeof ev.data === "string" ? ev.data : new Uint8Array(ev.data as ArrayBuffer));
+        } catch {}
+      };
+      upstream.onclose = () => {
+        try {
+          ws.close();
+        } catch {}
+      };
+    },
+    message(ws, msg) {
+      if (ws.data.upstream?.readyState === WebSocket.OPEN) {
+        ws.data.upstream.send(typeof msg === "string" ? msg : new Uint8Array(msg));
+      }
+    },
+    close(ws) {
+      try {
+        ws.data.upstream?.close();
+      } catch {}
+    },
+  },
 });
 
-console.log(`Nomadic Connect Relay listening on http://localhost:${server.port}`);
+console.log(`Nomadic Connect Relay (HTTP + WS) listening on http://localhost:${server.port}`);
 console.log(`  Primary (laptop): ${LAPTOP.http}`);
 console.log(`  Standby (cloud):  ${CLOUD_NODES.map((n) => n.http).join(", ")}`);
