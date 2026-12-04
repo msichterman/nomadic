@@ -1,59 +1,70 @@
 #!/usr/bin/env bun
 /**
- * Nomadic Tailscale + R2/S3 native node launcher (`bun run up`).
- *
- * Auto-detects this machine's Tailscale IPv4 (100.64.x.x) and starts a real
- * workerd cluster node on `--cluster-addr <tailscale-ip>:7000` backed by your
- * shared Cloudflare R2 / AWS S3 / GCS bucket.
+ * Nomadic Tailscale + R2/S3 native node launcher (`bun run up`) — idiomatic Effect v4.
  */
 
-import { execSync, spawn } from "node:child_process";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Command, Flag } from "effect/cli";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-function detectTailscaleIp(): string | null {
-  try {
-    return execSync("tailscale ip -4", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim()
-      .split("\n")[0] || null;
-  } catch {
-    return null;
-  }
-}
+const upCmd = Command.make(
+  "up",
+  {
+    port: Flag.String("port").pipe(Flag.withDefault(process.env.PORT ?? "8787")),
+  },
+  ({ port }) =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-const clusterIp = process.env.CLUSTER_IP ?? detectTailscaleIp() ?? "127.0.0.1";
-const httpPort = process.env.PORT ?? "8787";
-const bucket = process.env.WORKERD_CLUSTER_BUCKET;
+      const tailscaleIp = yield* spawner
+        .string(ChildProcess.make("tailscale", ["ip", "-4"]))
+        .pipe(
+          Effect.map((s) => s.trim().split("\n")[0] || "127.0.0.1"),
+          Effect.catch(() => Effect.succeed("127.0.0.1")),
+        );
 
-if (!bucket) {
-  console.log("Nomadic Tailscale + R2/S3 Launcher");
-  console.log(`Detected cluster IP: ${clusterIp}`);
-  console.log("\nSet these env vars to join a live cross-machine workerd cluster:");
-  console.log("  export AWS_ENDPOINT_URL=https://<ACCOUNT_ID>.r2.cloudflarestorage.com");
-  console.log("  export AWS_REGION=auto");
-  console.log("  export AWS_ACCESS_KEY_ID=...");
-  console.log("  export AWS_SECRET_ACCESS_KEY=...");
-  console.log("  export WORKERD_CLUSTER_BUCKET=s3://<BUCKET>/nomadic");
-  console.log("  export WORKERD_CLUSTER_KEY=$(openssl rand -hex 32)");
-  console.log("\nStarting single-node local workerd instead (no bucket configured)...");
-  const child = spawn("bunx", ["workerd", "serve", "--experimental", "./worker", "-s", `http=localhost:${httpPort}`], {
-    stdio: "inherit",
-  });
-  child.on("exit", (code) => process.exit(code ?? 0));
-} else {
-  console.log(`Starting Nomadic workerd cluster node on ${clusterIp}:7000 (HTTP :${httpPort})...`);
-  console.log(`Shared cluster bucket: ${bucket}`);
-  const child = spawn(
-    "bunx",
-    [
-      "workerd",
-      "serve",
-      "--experimental",
-      "./worker",
-      "--cluster-addr",
-      `${clusterIp}:7000`,
-      "-s",
-      `http=0.0.0.0:${httpPort}`,
-    ],
-    { stdio: "inherit" },
-  );
-  child.on("exit", (code) => process.exit(code ?? 0));
-}
+      const clusterIp = process.env.CLUSTER_IP ?? tailscaleIp;
+      const bucket = process.env.WORKERD_CLUSTER_BUCKET;
+
+      if (!bucket) {
+        yield* Console.log(`Nomadic Launcher (detected IP: ${clusterIp})`);
+        yield* Console.log("No WORKERD_CLUSTER_BUCKET set — starting single-node local workerd...");
+        const handle = yield* spawner.spawn(
+          ChildProcess.make(
+            "bunx",
+            ["workerd", "serve", "--experimental", "./worker", "-s", `http=localhost:${port}`],
+            { stdout: "inherit", stderr: "inherit", extendEnv: true },
+          ),
+        );
+        yield* handle.exitCode;
+        return;
+      }
+
+      yield* Console.log(`Starting Nomadic workerd cluster node on ${clusterIp}:7000 (HTTP :${port})`);
+      yield* Console.log(`Shared cluster bucket: ${bucket}`);
+      const handle = yield* spawner.spawn(
+        ChildProcess.make(
+          "bunx",
+          [
+            "workerd",
+            "serve",
+            "--experimental",
+            "./worker",
+            "--cluster-addr",
+            `${clusterIp}:7000`,
+            "-s",
+            `http=0.0.0.0:${port}`,
+          ],
+          { stdout: "inherit", stderr: "inherit", extendEnv: true },
+        ),
+      );
+      yield* handle.exitCode;
+    }).pipe(Effect.scoped),
+).pipe(Command.withDescription("Start a native Tailscale + R2/S3 workerd cluster node"));
+
+Command.run(upCmd, { version: "1.0.0" }).pipe(
+  Effect.provide(BunServices.layer),
+  BunRuntime.runMain,
+);

@@ -1,65 +1,92 @@
 #!/usr/bin/env bun
 /**
- * Single-command local dev loop (`bun run dev`).
+ * Single-command local dev loop (`bun run dev`) — idiomatic Effect v4.
  *
- * Builds the Worker, starts local `workerd` on :8787, and joins this machine
- * as a local executor node in one process — zero Docker required for inner-loop dev.
+ * Uses `effect/cli`, `ChildProcessSpawner`, `Effect.scoped`, and `Schedule`
+ * to build the Worker, start local `workerd`, wait for readiness, and join
+ * this machine as an executor in one supervised scope.
  */
 
-import { spawn } from "node:child_process";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Command, Flag } from "effect/cli";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import os from "node:os";
 
-const port = process.env.PORT ?? "8787";
-const allowExec = process.argv.includes("--allow-exec");
-const hub = `http://localhost:${port}`;
+class DevError extends Schema.TaggedError<DevError>()("DevError", {
+  message: Schema.String,
+}) {}
 
-// 1. Build Worker bundle
-const build = Bun.spawnSync(["bun", "run", "build:worker"], { stdio: ["inherit", "inherit", "inherit"] });
-if (build.exitCode !== 0) process.exit(build.exitCode ?? 1);
+const devCmd = Command.make(
+  "dev",
+  {
+    port: Flag.String("port").pipe(Flag.withDefault(process.env.PORT ?? "8787")),
+    allowExec: Flag.Boolean("allow-exec").pipe(Flag.withDefault(false)),
+  },
+  ({ port, allowExec }) =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const hub = `http://localhost:${port}`;
 
-// 2. Start workerd
-console.log(`[nomadic dev] Starting workerd on ${hub}...`);
-const workerd = spawn("bunx", ["workerd", "serve", "--experimental", "./worker", "-s", `http=localhost:${port}`], {
-  stdio: "inherit",
-});
+      // 1. Build Worker bundle
+      const buildCode = yield* spawner.exitCode(
+        ChildProcess.make("bun", ["run", "build:worker"], { stdout: "inherit", stderr: "inherit" }),
+      );
+      if (Number(buildCode) !== 0) {
+        return yield* new DevError({ message: `build:worker failed with exit code ${buildCode}` });
+      }
 
-// Wait for workerd HTTP listener
-for (let i = 0; i < 30; i++) {
-  try {
-    const r = await fetch(`${hub}/api/node`);
-    if (r.ok) break;
-  } catch {}
-  await Bun.sleep(200);
-}
+      // 2. Start local workerd inside the scope (auto-terminated on Ctrl-C)
+      yield* Console.log(`[nomadic dev] Starting workerd on ${hub}...`);
+      const workerd = yield* spawner.spawn(
+        ChildProcess.make(
+          "bunx",
+          ["workerd", "serve", "--experimental", "./worker", "-s", `http=localhost:${port}`],
+          { stdout: "inherit", stderr: "inherit", extendEnv: true },
+        ),
+      );
 
-// 3. Start local machine executor sidecar
-const joinArgs = [
-  "run",
-  "scripts/nomadic-join.ts",
-  "--name",
-  os.hostname().replace(/\.local$/i, ""),
-  "--tags",
-  `${os.platform()},local,dev`,
-  "--hub",
-  hub,
-];
-if (allowExec) joinArgs.push("--allow-exec");
+      // 3. Wait for /api/node readiness with Schedule retry
+      yield* Effect.tryPromise({
+        try: async () => {
+          const r = await fetch(`${hub}/api/node`);
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        },
+        catch: (e) => new DevError({ message: String(e) }),
+      }).pipe(
+        Effect.retry({ schedule: Schedule.spaced("200 millis"), times: 30 }),
+      );
 
-const sidecar = spawn("bun", joinArgs, { stdio: "inherit" });
+      // 4. Start local machine executor sidecar inside the same scope
+      const joinArgs = [
+        "run",
+        "scripts/nomadic-join.ts",
+        "--name",
+        os.hostname().replace(/\.local$/i, ""),
+        "--tags",
+        `${os.platform()},local,dev`,
+        "--hub",
+        hub,
+      ];
+      if (allowExec) joinArgs.push("--allow-exec");
 
-console.log(`\n[nomadic dev] Ready! Try in another terminal:`);
-console.log(`  NOMADIC_HUB=${hub} bun run nomadic -- run --label demo "echo hello from nomadic"`);
-console.log(`  NOMADIC_HUB=${hub} bun run nomadic -- events`);
-console.log(`  NOMADIC_HUB=${hub} bun run nomadic -- errors --context 5\n`);
+      yield* spawner.spawn(
+        ChildProcess.make("bun", joinArgs, { stdout: "inherit", stderr: "inherit", extendEnv: true }),
+      );
 
-const shutdown = () => {
-  sidecar.kill("SIGINT");
-  workerd.kill("SIGTERM");
-  process.exit(0);
-};
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
-workerd.on("exit", (code) => {
-  sidecar.kill("SIGINT");
-  process.exit(code ?? 0);
-});
+      yield* Console.log(`\n[nomadic dev] Ready! Try in another terminal:`);
+      yield* Console.log(`  NOMADIC_HUB=${hub} bun run nomadic -- run --label demo "echo hello"`);
+      yield* Console.log(`  NOMADIC_HUB=${hub} bun run nomadic -- events`);
+      yield* Console.log(`  NOMADIC_HUB=${hub} bun run nomadic -- errors --context 5\n`);
+
+      yield* workerd.exitCode;
+    }).pipe(Effect.scoped),
+).pipe(Command.withDescription("Run local workerd + machine executor in one command"));
+
+Command.run(devCmd, { version: "1.0.0" }).pipe(
+  Effect.provide(BunServices.layer),
+  BunRuntime.runMain,
+);

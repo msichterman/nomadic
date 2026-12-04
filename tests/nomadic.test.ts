@@ -309,3 +309,84 @@ describe("Scenario 3: Rex-Style CLI Verbs & Encrypted Per-Account Login Vault", 
     expect(getBad.exitCode).not.toBe(0);
   });
 });
+
+describe("Scenario 4: Live Effect Sidecar (nomadic-join --allow-exec) & Connect Relay Failover", () => {
+  test("live nomadic-join sidecar executes real shell command and streams stdout to nomadic run", async () => {
+    const sidecar = spawn(
+      "bun",
+      ["run", "scripts/nomadic-join.ts", "--name", "live-exec", "--tags", "local,sh", "--hub", HUB, "--allow-exec"],
+      { stdio: "ignore" },
+    );
+
+    try {
+      // Wait for @live-exec to appear online in MachineRegistryDO
+      let online = false;
+      for (let i = 0; i < 30; i++) {
+        const res = (await (await fetch(`${HUB}/api/machines`)).json()) as {
+          machines: Array<{ machineId: string; online: boolean }>;
+        };
+        if (res.machines.some((m) => m.machineId === "live-exec" && m.online)) {
+          online = true;
+          break;
+        }
+        await Bun.sleep(150);
+      }
+      expect(online).toBe(true);
+
+      const res = await runCli([
+        "run",
+        "--label",
+        "live-sh",
+        "--machine",
+        "@live-exec",
+        "echo nomadic-effect-stream-ok",
+      ]);
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toContain("nomadic-effect-stream-ok");
+    } finally {
+      sidecar.kill("SIGINT");
+    }
+  });
+
+  test("live Connect Relay automatically fails over to cloud node when laptop is unreachable", async () => {
+    const relayPort = 18890;
+    const relay = spawn("bun", ["run", "relay/connect-relay.ts"], {
+      env: {
+        ...process.env,
+        RELAY_PORT: String(relayPort),
+        LAPTOP_URL: "http://localhost:19999",
+        LAPTOP_READY_URL: "http://localhost:19999/ready",
+        CLOUD_1_URL: HUB,
+        CLOUD_1_READY_URL: `${HUB}/api/node`,
+        CLOUD_2_URL: HUB,
+        CLOUD_2_READY_URL: `${HUB}/api/node`,
+      },
+      stdio: "ignore",
+    });
+
+    try {
+      let statusRes: Response | null = null;
+      for (let i = 0; i < 30; i++) {
+        try {
+          const r = await fetch(`http://localhost:${relayPort}/_connect/status`);
+          if (r.ok) {
+            statusRes = r;
+            break;
+          }
+        } catch {}
+        await Bun.sleep(150);
+      }
+      expect(statusRes).not.toBeNull();
+      const status = (await statusRes!.json()) as { activeTier: string };
+      expect(status.activeTier).toBe("cloud");
+
+      const proxied = await fetch(`http://localhost:${relayPort}/api/node`);
+      expect(proxied.ok).toBe(true);
+      expect(proxied.headers.get("x-compute-tier")).toBe("cloud");
+      const nodeInfo = (await proxied.json()) as { name: string };
+      expect(nodeInfo.name).toBe("nomadic");
+    } finally {
+      relay.kill("SIGTERM");
+    }
+  });
+});
