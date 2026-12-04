@@ -1,24 +1,30 @@
 # Nomadic
 
-> **Cloud-agnostic, laptop-to-cloud teleporting Durable Objects** powered by **[workerd](https://workerd.dev/)** + **[Alchemy](https://alchemy.run/)**.
+> **Headless, Effect-first, cloud-agnostic Durable Objects** powered by **[workerd](https://workerd.dev/)** + **[Alchemy](https://alchemy.run/)**, with **`chat` SDK** immortal threads and **`files-sdk`** cloud-agnostic object storage.
 
-Run SQLite-backed Durable Objects locally on your laptop for free while your lid is open — and the instant you close your laptop, seamlessly teleport live AI agents, WebSocket rooms, and durable workflows to **any cloud** (Cloudflare R2 + Docker, Kubernetes, AWS, Fly, Hetzner) while texting or emailing your phone for approvals.
+Run SQLite-backed Durable Objects locally on your laptop while your lid is open — and the instant you close your laptop, seamlessly teleport active Slack / WhatsApp / Discord threads and artifacts to **any cloud** via a shared S3/R2/GCS bucket.
 
 ---
 
-## Flagship Demo: "Close Your Laptop" Teleporting AI Agent
+## What Makes Nomadic Unique
 
-1. **Auto Local Compute First (T3-Code-Connect Style)** — The Connect Relay ([relay/connect-relay.ts](relay/connect-relay.ts)) exposes one permanent URL (`http://localhost:8780`). While your laptop's `workerd` node is online, requests route locally (`💻 laptop` tier: local tools, local models, zero cloud compute cost).
-2. **Close Your Laptop Lid → Seamless Cloud Teleport** — The instant your laptop stops/sleeps, the Relay automatically fails over to Cloud Standby `workerd` nodes sharing the same S3/R2 bucket. After `workerd`'s ~20s lease expiry, the cloud node claims the Durable Object from the bucket with **zero lost SQLite state**, detects the tier change (`💻 laptop → ☁️ cloud`), shifts its capability profile to cloud models, and resumes the durable mission.
-3. **Two-Way Phone Messaging (SMS / Email / Chat SDK)** — When the agent hits its Human-in-the-Loop approval gate (even while your laptop is closed!), it texts/emails your phone (Twilio SMS, Resend/Cloudflare Email, or Chat SDK webhook — plus an interactive built-in Phone UI). Replying **`APPROVE`** resumes Step 4 in the cloud and sends a completion receipt.
+1. **One Immortal `chat` SDK Thread Across Laptop Sleep** ([worker/src/services/ChatState.ts](worker/src/services/ChatState.ts))
+   - Implements `chat` SDK's `StateAdapter` directly on the Durable Object's embedded SQLite DB — **zero Redis, zero Postgres**.
+   - Every Slack / Discord / WhatsApp / Teams thread maps 1:1 to a `TeleportAgentDO`. Message it while your laptop is open (`💻 laptop`), close your lid, keep replying in the **exact same thread** from your phone, and a cloud `workerd` node claims the lease and answers with full memory.
+2. **Cloud-Agnostic Object Storage via `files-sdk` + Effect** ([worker/src/services/BlobStore.ts](worker/src/services/BlobStore.ts))
+   - Wraps `files-sdk` (`files-sdk/s3-fetch` for RustFS / R2 / S3 / GCS, `files-sdk/memory` for zero-config tests) as a minimal Effect `Context.Service` + `Layer`.
+   - Large artifacts (traces, diffs, screenshots, thread attachments) uploaded on your laptop are immediately readable by the cloud node after teleportation.
+3. **Headless & Effect-First by Default**
+   - Both infrastructure (`alchemy.run.ts`) and runtime (`worker/src/`) share the same Effect `Layer` model.
+   - Pure JSON + WebSocket + webhook API (`POST /api/chat/:platform/webhook`, `GET/POST /api/threads/:threadId/...`) with zero inline UI bloat.
 
 ---
 
 ## Architecture
 
 ```
-            Phone (SMS / Email / Chat SDK) ◄────────────────────────┐
-            Browser (Live WebSocket Dashboard)                      │
+        Slack / Discord / WhatsApp / Teams (chat SDK) ◄─────────────┐
+        Headless HTTP & WebSocket Clients                           │
                             │                                       │
                             ▼                                       │
               ┌───────────────────────────┐                         │
@@ -29,12 +35,13 @@ Run SQLite-backed Durable Objects locally on your laptop for free while your lid
                     ▼               ▼                               │
           ┌──────────────┐   ┌───────────────────────────┐          │
           │ 💻 Laptop    │   │ ☁️ Cloud Standby Nodes    │──────────┘
-          │ workerd-1    │◄─►│ workerd-2 / workerd-3     │  Outbound SMS / Email /
-          │ :8781        │   │ :8782 / :8783  (port 7000)│  Chat SDK
+          │ workerd-1    │◄─►│ workerd-2 / workerd-3     │
+          │ :8781        │   │ :8782 / :8783  (port 7000)│
           └──────┬───────┘   └─────────────┬─────────────┘
                  │                         │
                  └───────────┬─────────────┘
-                             │ S3 conditional writes (If-None-Match / If-Match)
+                             │ • workerd leases & SQLite WAL (conditional writes)
+                             │ • files-sdk/s3-fetch thread artifacts & attachments
                              ▼
           ┌──────────────────────────────────────────┐
           │       Shared Object Store Bucket         │
@@ -42,15 +49,6 @@ Run SQLite-backed Durable Objects locally on your laptop for free while your lid
           │ • Cloud: Cloudflare R2 / AWS S3 / GCS    │
           └──────────────────────────────────────────┘
 ```
-
-### Durable Objects Inside `worker/src/index.ts`
-
-All four Durable Objects use `storage: "sqlite"` and run identically on every target:
-
-- **`TeleportAgentDO`** — Local ↔ Cloud capability-shifting AI agent with hibernatable WebSockets (`WS /api/teleport/:id/ws`), durable step alarms, and two-way SMS/Email/Chat webhooks (`POST /api/teleport/:id/inbound/:channel`).
-- **`CounterDO`** — Linearizable SQLite counter proving single-leader routing (`entryNode` vs `leaderNode`, `forwarded: true`) and crash failover.
-- **`AgentSessionDO`** — Stateful AI agent memory, checkpoints, and durable `storage.setAlarm()` wakeups.
-- **`LockDO`** — Distributed mutex with monotonic fencing tokens (`409 Conflict` on contention) + token-bucket rate limiter.
 
 ---
 
@@ -67,21 +65,21 @@ bun install
 bun run deploy:yes
 ```
 
-### 2. Start the Connect Relay & Open the Live Dashboard
+### 2. Run the Automated Immortal Thread Verification
+
+```bash
+# Posts Turn 1 + files-sdk attachment on LAPTOP -> stops laptop container ->
+# replies in the exact same Slack thread from phone -> CLOUD node resumes
+# with full SQLite memory and downloads the laptop's files-sdk artifact!
+bun run verify:immortal
+```
+
+### 3. Optional: Start the Connect Relay
 
 ```bash
 bun run relay
-# Open http://localhost:8780
-```
-
-### 3. Run the Automated Verifications
-
-```bash
-# Verify "Close Your Laptop" -> Cloud Teleport -> Twilio SMS "APPROVE" -> Email Receipt
-bun run verify:teleport
-
-# Verify CounterDO, AgentSessionDO, LockDO + live leader crash failover
-bun run verify:failover
+# http://localhost:8780/api/node
+# http://localhost:8780/_connect/status
 ```
 
 ### 4. Tear Down
@@ -94,7 +92,7 @@ bun run destroy
 
 ## Deploying to Any Cloud with Alchemy
 
-Swap `TARGET` to target a different cloud with the exact same Durable Objects Worker:
+Swap `TARGET` to deploy the exact same headless Durable Objects Worker anywhere:
 
 | Target | Command | What Alchemy Provisions |
 | :--- | :--- | :--- |
@@ -103,34 +101,31 @@ Swap `TARGET` to target a different cloud with the exact same Durable Objects Wo
 | **AWS** | `TARGET=aws bun run deploy` | Amazon S3 bucket (native conditional writes) + cluster key + VPC node config |
 | **Cloudflare** | `TARGET=cloudflare bun run deploy` | Cloudflare R2 bucket (zero-egress S3 store for hybrid clusters) |
 
-### Optional Real Phone / Chat Environment Variables
-
-Set any of these on your `workerd` nodes to switch from the built-in simulator to live delivery:
-- **Twilio SMS:** `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM`, `PHONE_TO`
-- **Resend Email:** `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_TO`
-- **Chat SDK / Slack / Telegram Webhook:** `CHAT_WEBHOOK_URL`
-
 ---
 
 ## Project Structure
 
 ```
-├── alchemy.run.ts             # Unified Alchemy Stack selecting cloud target via TARGET env
+├── alchemy.run.ts                     # Unified Alchemy Stack selecting cloud target via TARGET
 ├── relay/
-│   └── connect-relay.ts       # T3-Code-Connect-style auto laptop -> cloud standby relay
+│   └── connect-relay.ts               # Auto laptop -> cloud standby HTTP relay
 ├── infra/
-│   ├── types.ts               # Shared cloud-agnostic WorkerdClusterConfig
-│   ├── docker.ts              # Live 3-node cluster (laptop + 2 cloud standby + RustFS)
-│   ├── kubernetes.ts          # EKS / GKE / k3s cluster (@alchemy.run/kubernetes)
-│   ├── aws.ts                 # AWS S3 + VPC foundation (@alchemy.run/aws)
-│   └── cloudflare.ts          # Cloudflare R2 backing (@alchemy.run/cloudflare)
+│   ├── types.ts                       # Shared cloud-agnostic WorkerdClusterConfig
+│   ├── docker.ts                      # 3-node local cluster (laptop + 2 cloud standby + RustFS)
+│   ├── kubernetes.ts                  # EKS / GKE / k3s cluster (@alchemy.run/kubernetes)
+│   ├── aws.ts                         # AWS S3 + VPC foundation (@alchemy.run/aws)
+│   └── cloudflare.ts                  # Cloudflare R2 backing (@alchemy.run/cloudflare)
 ├── worker/
-│   ├── wrangler.jsonc         # Standard Workers config with 4 SQLite Durable Object exports
-│   ├── Dockerfile             # FROM cloudflare/workerd:latest
-│   └── src/index.ts           # TeleportAgentDO, CounterDO, AgentSessionDO, LockDO + Live UI
+│   ├── wrangler.jsonc                 # Standard Workers config with SQLite Durable Objects
+│   ├── Dockerfile                     # FROM cloudflare/workerd:latest
+│   └── src/
+│       ├── index.ts                   # Headless Effect Worker + TeleportAgentDO
+│       └── services/
+│           ├── BlobStore.ts           # Effect BlobStore Layer powered by files-sdk
+│           └── ChatState.ts           # Durable Object SQLite StateAdapter for chat SDK
 └── scripts/
-    ├── verify-teleport.ts     # Automated "Close Laptop" -> Cloud Teleport -> SMS Approval test
-    └── verify-cluster.ts      # Multi-node routing, alarms, mutex & live crash failover test
+    ├── verify-immortal-thread.ts      # Live chat SDK + files-sdk + laptop-close verification
+    └── verify-cluster.ts              # Multi-node routing, alarms, mutex & crash failover test
 ```
 
 ## License

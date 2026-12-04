@@ -14,7 +14,7 @@
     "destroy": "alchemy destroy",
     "verify": "bun run scripts/verify-cluster.ts",
     "verify:failover": "bun run scripts/verify-cluster.ts --failover",
-    "verify:teleport": "bun run scripts/verify-teleport.ts",
+    "verify:immortal": "bun run scripts/verify-immortal-thread.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
@@ -35,6 +35,8 @@
     "@effect/platform-bun": "^4.2.0",
     "@effect/platform-node": "^4.2.0",
     "alchemy": "^2.0.0-beta.88",
-    "effect": "^4.2.0"
+    "chat": "^4.45.0",
+    "effect": "^4.2.0",
+    "files-sdk": "^3.2.1"
   }
 }
