@@ -11,10 +11,12 @@
     "deploy:aws": "TARGET=aws alchemy deploy",
     "deploy:cf": "TARGET=cloudflare alchemy deploy",
     "relay": "bun run relay/connect-relay.ts",
+    "join": "bun run scripts/nomadic-join.ts",
     "destroy": "alchemy destroy",
     "verify": "bun run scripts/verify-cluster.ts",
     "verify:failover": "bun run scripts/verify-cluster.ts --failover",
     "verify:immortal": "bun run scripts/verify-immortal-thread.ts",
+    "verify:mesh": "bun run scripts/verify-mesh.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

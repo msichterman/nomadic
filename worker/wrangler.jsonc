@@ -7,7 +7,8 @@
     "CounterDO": { "type": "durable-object", "storage": "sqlite" },
     "AgentSessionDO": { "type": "durable-object", "storage": "sqlite" },
     "LockDO": { "type": "durable-object", "storage": "sqlite" },
-    "TeleportAgentDO": { "type": "durable-object", "storage": "sqlite" }
+    "TeleportAgentDO": { "type": "durable-object", "storage": "sqlite" },
+    "MachineRegistryDO": { "type": "durable-object", "storage": "sqlite" }
   },
   "r2_buckets": [
     { "binding": "ARTIFACTS", "bucket_name": "artifacts" }

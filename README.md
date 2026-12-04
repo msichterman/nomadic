@@ -14,7 +14,10 @@ Run SQLite-backed Durable Objects locally on your laptop while your lid is open 
 2. **Cloud-Agnostic Object Storage via `files-sdk` + Effect** ([worker/src/services/BlobStore.ts](worker/src/services/BlobStore.ts))
    - Wraps `files-sdk` (`files-sdk/s3-fetch` for RustFS / R2 / S3 / GCS, `files-sdk/memory` for zero-config tests) as a minimal Effect `Context.Service` + `Layer`.
    - Large artifacts (traces, diffs, screenshots, thread attachments) uploaded on your laptop are immediately readable by the cloud node after teleportation.
-3. **Headless & Effect-First by Default**
+3. **Multi-Machine Agent Mesh (`MachineRegistryDO` + `bun run join`)**
+   - Emulates **T3 Connect** across any number of computers (**MacBook**, **Linux GPU rig**, **home Mac Mini**, **cloud standby**) over localhost or Tailscale (`100.64.x.x:7000`).
+   - Dispatch tasks to a specific machine (`@macbook`), by capability tag (`requiredTag: "gpu"`), or automatically fall back to an `always-on` cloud node when your laptop goes offline.
+4. **Headless & Effect-First by Default**
    - Both infrastructure (`alchemy.run.ts`) and runtime (`worker/src/`) share the same Effect `Layer` model.
    - Pure JSON + WebSocket + webhook API (`POST /api/chat/:platform/webhook`, `GET/POST /api/threads/:threadId/...`) with zero inline UI bloat.
 
@@ -65,16 +68,27 @@ bun install
 bun run deploy:yes
 ```
 
-### 2. Run the Automated Immortal Thread Verification
+### 2. Run the Automated Verifications
 
 ```bash
-# Posts Turn 1 + files-sdk attachment on LAPTOP -> stops laptop container ->
-# replies in the exact same Slack thread from phone -> CLOUD node resumes
-# with full SQLite memory and downloads the laptop's files-sdk artifact!
+# Verify Immortal Thread (chat SDK + files-sdk + laptop-close cloud takeover)
 bun run verify:immortal
+
+# Verify Multi-Machine Agent Mesh (@macbook, @gpu-rig, @cloud-standby + auto-fallback)
+bun run verify:mesh
 ```
 
-### 3. Optional: Start the Connect Relay
+### 3. Join Any Computer as a Local Agent Node (T3 Connect Style)
+
+```bash
+# On your MacBook:
+bun run join -- --name macbook --tags macos,local,repo --hub http://localhost:8780
+
+# On your Linux GPU box (e.g. over Tailscale):
+bun run join -- --name gpu-rig --tags linux,gpu,ollama --hub http://100.64.0.10:8787
+```
+
+### 4. Optional: Start the Connect Relay
 
 ```bash
 bun run relay
@@ -124,6 +138,8 @@ Swap `TARGET` to deploy the exact same headless Durable Objects Worker anywhere:
 │           ├── BlobStore.ts           # Effect BlobStore Layer powered by files-sdk
 │           └── ChatState.ts           # Durable Object SQLite StateAdapter for chat SDK
 └── scripts/
+    ├── nomadic-join.ts                # T3-Connect-style local machine sidecar CLI
+    ├── verify-mesh.ts                 # Multi-machine registration, GPU routing & fallback test
     ├── verify-immortal-thread.ts      # Live chat SDK + files-sdk + laptop-close verification
     └── verify-cluster.ts              # Multi-node routing, alarms, mutex & crash failover test
 ```

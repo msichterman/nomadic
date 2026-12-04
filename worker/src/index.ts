@@ -61,6 +61,7 @@ interface ExecutionContext {
     AgentSessionDO: DurableObjectNamespace;
     LockDO: DurableObjectNamespace;
     TeleportAgentDO: DurableObjectNamespace;
+    MachineRegistryDO: DurableObjectNamespace;
   };
 }
 
@@ -548,6 +549,259 @@ export class LockDO {
 }
 
 // ---------------------------------------------------------------------------
+// 5. MachineRegistryDO — Multi-Machine Agent Mesh (T3 Connect Style)
+// ---------------------------------------------------------------------------
+const HEARTBEAT_TTL_MS = 30_000;
+
+export class MachineRegistryDO {
+  private state: DurableObjectState;
+  private initialized = false;
+
+  constructor(state: DurableObjectState) {
+    this.state = state;
+  }
+
+  private ensureSchema() {
+    if (this.initialized) return;
+    this.state.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS machines (
+        machine_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        tier TEXT NOT NULL DEFAULT 'local',
+        endpoint TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        process_id TEXT NOT NULL DEFAULT '',
+        last_heartbeat INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS mesh_tasks (
+        id TEXT PRIMARY KEY,
+        requested_target TEXT,
+        required_tag TEXT,
+        assigned_machine TEXT NOT NULL,
+        fallback_used INTEGER NOT NULL DEFAULT 0,
+        command TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'queued',
+        result_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    this.initialized = true;
+  }
+
+  private listMachines(now: number) {
+    return this.state.storage.sql
+      .exec(`SELECT * FROM machines ORDER BY name ASC`)
+      .toArray()
+      .map((r) => {
+        const lastHb = Number(r.last_heartbeat);
+        const online = now - lastHb <= HEARTBEAT_TTL_MS;
+        return {
+          machineId: String(r.machine_id),
+          name: String(r.name),
+          tier: String(r.tier),
+          endpoint: String(r.endpoint),
+          tags: JSON.parse(String(r.tags_json)) as string[],
+          processId: String(r.process_id),
+          online,
+          lastHeartbeat: new Date(lastHb).toISOString(),
+        };
+      });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    this.ensureSchema();
+    const url = new URL(request.url);
+    const now = Date.now();
+    const entryNode = request.headers.get("x-entry-node") ?? getProcessId();
+
+    // POST /api/machines/register — join or heartbeat a computer into the mesh
+    if (request.method === "POST" && url.pathname.endsWith("/register")) {
+      const b = (await request.json().catch(() => ({}))) as {
+        machineId?: string;
+        name?: string;
+        tier?: string;
+        endpoint?: string;
+        tags?: string[];
+        offline?: boolean;
+      };
+      const machineId = (b.machineId ?? b.name ?? `machine-${crypto.randomUUID().slice(0, 6)}`).toLowerCase();
+      const name = b.name ?? machineId;
+      const heartbeat = b.offline ? 0 : now;
+
+      this.state.storage.sql.exec(
+        `INSERT OR REPLACE INTO machines (machine_id, name, tier, endpoint, tags_json, process_id, last_heartbeat)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        machineId,
+        name,
+        b.tier ?? "local",
+        b.endpoint ?? "",
+        JSON.stringify(b.tags ?? []),
+        getProcessId(),
+        heartbeat,
+      );
+
+      return Response.json({
+        ok: true,
+        machineId,
+        online: !b.offline,
+        entryNode,
+        leaderNode: getProcessId(),
+        forwarded: entryNode !== getProcessId(),
+      });
+    }
+
+    // POST /api/machines/dispatch — targeted (@macbook) or tag-matched (gpu) dispatch with auto-fallback
+    if (request.method === "POST" && url.pathname.endsWith("/dispatch")) {
+      const b = (await request.json().catch(() => ({}))) as {
+        targetMachine?: string;
+        requiredTag?: string;
+        command?: string;
+        payload?: unknown;
+      };
+      if (!b.command) {
+        return Response.json({ error: "command is required" }, { status: 400 });
+      }
+
+      const all = this.listMachines(now);
+      const online = all.filter((m) => m.online);
+      if (online.length === 0) {
+        return Response.json({ error: "No online machines in mesh" }, { status: 503 });
+      }
+
+      const requested = b.targetMachine?.replace(/^@/, "").toLowerCase();
+      let chosen = requested ? online.find((m) => m.machineId === requested || m.name.toLowerCase() === requested) : undefined;
+      let fallbackUsed = false;
+
+      if (!chosen && b.requiredTag) {
+        chosen = online.find((m) => m.tags.includes(b.requiredTag!));
+      }
+      if (!chosen) {
+        // Fallback to an always-on/cloud machine first, else any online machine
+        chosen =
+          online.find((m) => m.tags.includes("always-on") || m.tier === "cloud") ??
+          online[0]!;
+        if (requested || b.requiredTag) fallbackUsed = true;
+      }
+
+      const taskId = `task-${crypto.randomUUID().slice(0, 8)}`;
+      const iso = new Date(now).toISOString();
+      this.state.storage.sql.exec(
+        `INSERT INTO mesh_tasks (id, requested_target, required_tag, assigned_machine, fallback_used, command, payload_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+        taskId,
+        requested ?? null,
+        b.requiredTag ?? null,
+        chosen.machineId,
+        fallbackUsed ? 1 : 0,
+        b.command,
+        JSON.stringify(b.payload ?? {}),
+        iso,
+        iso,
+      );
+
+      return Response.json({
+        ok: true,
+        taskId,
+        assignedMachine: chosen.machineId,
+        assignedTier: chosen.tier,
+        fallbackUsed,
+        entryNode,
+        leaderNode: getProcessId(),
+        forwarded: entryNode !== getProcessId(),
+      });
+    }
+
+    // POST /api/machines/:machineId/poll — local sidecar claims next queued task
+    if (request.method === "POST" && url.pathname.endsWith("/poll")) {
+      const parts = url.pathname.split("/").filter(Boolean);
+      const machineId = decodeURIComponent(parts[2] ?? "").toLowerCase();
+      // Refresh heartbeat on poll
+      this.state.storage.sql.exec(
+        `UPDATE machines SET last_heartbeat = ? WHERE machine_id = ?`,
+        now,
+        machineId,
+      );
+
+      const rows = this.state.storage.sql
+        .exec(
+          `SELECT * FROM mesh_tasks WHERE assigned_machine = ? AND status = 'queued' ORDER BY created_at ASC LIMIT 1`,
+          machineId,
+        )
+        .toArray();
+      const task = rows[0];
+      if (!task) {
+        return Response.json({ task: null, leaderNode: getProcessId() });
+      }
+
+      this.state.storage.sql.exec(
+        `UPDATE mesh_tasks SET status = 'running', updated_at = ? WHERE id = ?`,
+        new Date(now).toISOString(),
+        task.id,
+      );
+
+      return Response.json({
+        task: {
+          taskId: String(task.id),
+          command: String(task.command),
+          payload: JSON.parse(String(task.payload_json)),
+          assignedMachine: String(task.assigned_machine),
+        },
+        leaderNode: getProcessId(),
+      });
+    }
+
+    // POST /api/machines/tasks/:taskId/complete — sidecar reports output
+    if (request.method === "POST" && url.pathname.endsWith("/complete")) {
+      const parts = url.pathname.split("/").filter(Boolean);
+      const taskId = decodeURIComponent(parts[3] ?? "");
+      const b = (await request.json().catch(() => ({}))) as {
+        status?: "completed" | "failed";
+        output?: unknown;
+      };
+      this.state.storage.sql.exec(
+        `UPDATE mesh_tasks SET status = ?, result_json = ?, updated_at = ? WHERE id = ?`,
+        b.status ?? "completed",
+        JSON.stringify(b.output ?? {}),
+        new Date(now).toISOString(),
+        taskId,
+      );
+      return Response.json({ ok: true, taskId, leaderNode: getProcessId() });
+    }
+
+    // GET /api/machines/tasks/:taskId — inspect task state from any node
+    if (request.method === "GET" && url.pathname.startsWith("/api/machines/tasks/")) {
+      const taskId = decodeURIComponent(url.pathname.slice("/api/machines/tasks/".length));
+      const rows = this.state.storage.sql
+        .exec(`SELECT * FROM mesh_tasks WHERE id = ?`, taskId)
+        .toArray();
+      const row = rows[0];
+      if (!row) return Response.json({ error: "Task not found" }, { status: 404 });
+      return Response.json({
+        taskId: String(row.id),
+        requestedTarget: row.requested_target,
+        requiredTag: row.required_tag,
+        assignedMachine: String(row.assigned_machine),
+        fallbackUsed: Boolean(row.fallback_used),
+        command: String(row.command),
+        status: String(row.status),
+        result: row.result_json ? JSON.parse(String(row.result_json)) : null,
+        leaderNode: getProcessId(),
+      });
+    }
+
+    // GET /api/machines — list all machines in the mesh
+    return Response.json({
+      machines: this.listMachines(now),
+      entryNode,
+      leaderNode: getProcessId(),
+      forwarded: entryNode !== getProcessId(),
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Headless HTTP + WebSocket Router
 // ---------------------------------------------------------------------------
 function forward(request: Request, env: Env, extra: Record<string, string> = {}): Request {
@@ -587,6 +841,11 @@ export default {
           "POST /api/threads/:threadId/messages",
           "POST /api/threads/:threadId/artifacts  (files-sdk)",
           "GET  /api/threads/:threadId/artifacts/:name",
+          "GET  /api/machines                     (multi-machine mesh)",
+          "POST /api/machines/register",
+          "POST /api/machines/dispatch",
+          "POST /api/machines/:id/poll",
+          "POST /api/machines/tasks/:taskId/complete",
           "POST /api/counter/:name/increment",
           "POST /api/lock/:resource/acquire",
         ],
@@ -626,6 +885,11 @@ export default {
       return ctx.exports.TeleportAgentDO.get(doId).fetch(
         forward(request, env, { "x-chat-platform": platform, "x-thread-id": threadId }),
       );
+    }
+
+    if (segments[0] === "api" && segments[1] === "machines") {
+      const id = ctx.exports.MachineRegistryDO.idFromName("global-mesh");
+      return ctx.exports.MachineRegistryDO.get(id).fetch(forward(request, env));
     }
 
     if (segments[0] === "api" && segments[1] === "counter" && segments[2]) {
