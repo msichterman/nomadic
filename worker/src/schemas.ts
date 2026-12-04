@@ -48,6 +48,18 @@ export const TaskStatusInput = Schema.Struct({
   note: Schema.optional(Schema.String),
 });
 
+export const TelemetrySpanInput = Schema.Struct({
+  source: Schema.optional(Schema.String), // "server" | "machine" | "thread" | "browser" | "otel"
+  level: Schema.optional(Schema.Literals(["debug", "info", "warn", "error"])),
+  name: Schema.String,
+  traceId: Schema.optional(Schema.String),
+  spanId: Schema.optional(Schema.String),
+  durationMs: Schema.optional(Schema.Number),
+  taskId: Schema.optional(Schema.String),
+  label: Schema.optional(Schema.String),
+  attributes: Schema.optional(Schema.Unknown),
+});
+
 export const TaskChunkInput = Schema.Struct({
   stream: Schema.optional(Schema.String),
   chunk: Schema.String,

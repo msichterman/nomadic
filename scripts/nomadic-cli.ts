@@ -189,19 +189,31 @@ const sendCmd = Command.make(
 
 const eventsCmd = Command.make(
   "events",
-  { follow: Flag.Boolean("follow").pipe(Flag.withDefault(false)) },
-  ({ follow }) =>
+  {
+    follow: Flag.Boolean("follow").pipe(Flag.withDefault(false)),
+    source: Flag.String("source").pipe(Flag.optional),
+    level: Flag.String("level").pipe(Flag.optional),
+  },
+  ({ follow, source, level }) =>
     Effect.gen(function* () {
       let cursor = 0;
+      const src = Option.getOrUndefined(source);
+      const lvl = Option.getOrUndefined(level);
       while (true) {
         const data = yield* Effect.tryPromise(async () => {
-          const r = await fetch(`${hub}/api/machines/events?after=${cursor}`, {
+          const params = new URLSearchParams({ after: String(cursor) });
+          if (src) params.set("source", src);
+          if (lvl) params.set("level", lvl);
+          const r = await fetch(`${hub}/api/machines/events?${params.toString()}`, {
             headers: authHeaders(),
           });
           if (!r.ok) throw new Error(`Events failed (${r.status}): ${await r.text()}`);
           return (await r.json()) as {
+            cursor: number;
             events: Array<{
               id: number;
+              source: string;
+              level: string;
               kind: string;
               taskId: string | null;
               label: string | null;
@@ -210,16 +222,57 @@ const eventsCmd = Command.make(
             }>;
           };
         });
+        cursor = Math.max(cursor, data.cursor);
         for (const ev of data.events) {
-          cursor = Math.max(cursor, ev.id);
-          const tag = ev.label ?? ev.taskId ?? "mesh";
-          yield* Console.log(`${ev.createdAt.slice(11, 19)} ${tag} ${ev.kind} ${JSON.stringify(ev.payload)}`);
+          const tag = ev.label ?? ev.taskId ?? ev.source;
+          yield* Console.log(
+            `${ev.createdAt.slice(11, 19)} [${ev.source}/${ev.level}] ${tag} ${ev.kind} ${JSON.stringify(ev.payload)}`,
+          );
         }
         if (!follow) return;
         yield* Effect.sleep("1 second");
       }
     }),
-).pipe(Command.withDescription("Stream mesh lifecycle events (working / waiting_on_you / done)"));
+).pipe(Command.withDescription("Stream filtered timeline events (--source, --level, --follow)"));
+
+const errorsCmd = Command.make(
+  "errors",
+  {
+    context: Flag.String("context").pipe(Flag.withDefault("5")),
+    json: Flag.Boolean("json").pipe(Flag.withDefault(false)),
+  },
+  ({ context, json }) =>
+    Effect.gen(function* () {
+      const data = yield* Effect.tryPromise(async () => {
+        const r = await fetch(`${hub}/api/machines/errors?context=${encodeURIComponent(context)}`, {
+          headers: authHeaders(),
+        });
+        if (!r.ok) throw new Error(`Errors failed (${r.status}): ${await r.text()}`);
+        return (await r.json()) as {
+          cursor: number;
+          count: number;
+          errors: Array<{
+            error: { id: number; source: string; kind: string; payload: unknown; createdAt: string };
+            context: Array<{ id: number; source: string; level: string; kind: string; payload: unknown }>;
+          }>;
+        };
+      });
+      if (json) {
+        yield* Console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      if (data.count === 0) {
+        yield* Console.log(`No errors recorded (cursor=${data.cursor})`);
+        return;
+      }
+      for (const item of data.errors) {
+        yield* Console.log(`\n[ERROR #${item.error.id}] ${item.error.source} ${item.error.kind} ${JSON.stringify(item.error.payload)}`);
+        for (const ctx of item.context) {
+          yield* Console.log(`  ctx #${ctx.id} [${ctx.source}/${ctx.level}] ${ctx.kind} ${JSON.stringify(ctx.payload)}`);
+        }
+      }
+    }),
+).pipe(Command.withDescription("Inspect errors with preceding timeline context (d3k-style)"));
 
 const vaultSetCmd = Command.make(
   "set",
@@ -283,7 +336,7 @@ const vaultCmd = Command.make("vault").pipe(
 
 const rootCmd = Command.make("nomadic").pipe(
   Command.withDescription("Nomadic — cloud-agnostic Durable Objects & multi-machine CLI"),
-  Command.withSubcommands([runCmd, waitCmd, captureCmd, sendCmd, eventsCmd, vaultCmd]),
+  Command.withSubcommands([runCmd, waitCmd, captureCmd, sendCmd, eventsCmd, errorsCmd, vaultCmd]),
 );
 
 Command.run(rootCmd, { version: "1.0.0" }).pipe(

@@ -13,12 +13,14 @@ import {
   TaskChunkInput,
   TaskSendInput,
   TaskStatusInput,
+  TelemetrySpanInput,
   ThreadMessageInput,
 } from "./schemas.ts";
 import { makeLanguageModelLayer } from "./services/AgentModel.ts";
 import { verifyBearerToken, verifyHmacSha256 } from "./services/Auth.ts";
 import { Files, makeFilesLayer } from "./services/BlobStore.ts";
 import { DurableObjectChatStateAdapter, type SqlStorageLike } from "./services/ChatState.ts";
+import { redactSensitive } from "./services/Telemetry.ts";
 
 let _processId: string | null = null;
 let _processStartedAt: string | null = null;
@@ -534,6 +536,8 @@ export class MachineRegistryDO {
       );
       CREATE TABLE IF NOT EXISTS mesh_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL DEFAULT 'mesh',
+        level TEXT NOT NULL DEFAULT 'info',
         kind TEXT NOT NULL,
         task_id TEXT,
         label TEXT,
@@ -555,13 +559,21 @@ export class MachineRegistryDO {
     return byLabel[0];
   }
 
-  private emitEvent(kind: string, taskId: string | null, label: string | null, payload: Record<string, unknown>) {
+  private emitEvent(
+    kind: string,
+    taskId: string | null,
+    label: string | null,
+    payload: Record<string, unknown>,
+    opts: { source?: string; level?: "debug" | "info" | "warn" | "error" } = {},
+  ) {
     this.state.storage.sql.exec(
-      `INSERT INTO mesh_events (kind, task_id, label, payload_json, created_at) VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO mesh_events (source, level, kind, task_id, label, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      opts.source ?? "mesh",
+      opts.level ?? "info",
       kind,
       taskId,
       label,
-      JSON.stringify(payload),
+      JSON.stringify(redactSensitive(payload)),
       new Date().toISOString(),
     );
   }
@@ -789,10 +801,13 @@ export class MachineRegistryDO {
         new Date(now).toISOString(),
         String(task.id),
       );
-      this.emitEvent("program.status_changed", String(task.id), task.label ? String(task.label) : null, {
-        state: b.programStatus,
-        note: b.note ?? null,
-      });
+      this.emitEvent(
+        "program.status_changed",
+        String(task.id),
+        task.label ? String(task.label) : null,
+        { state: b.programStatus, note: b.note ?? null },
+        { level: b.programStatus === "failed" ? "error" : "info" },
+      );
       return Response.json({ ok: true, taskId: String(task.id), programStatus: b.programStatus });
     }
 
@@ -834,27 +849,96 @@ export class MachineRegistryDO {
         new Date(now).toISOString(),
         taskId,
       );
-      this.emitEvent("program.status_changed", taskId, task?.label ? String(task.label) : null, {
-        state: programStatus,
-      });
+      this.emitEvent(
+        "program.status_changed",
+        taskId,
+        task?.label ? String(task.label) : null,
+        { state: programStatus },
+        { level: programStatus === "failed" ? "error" : "info" },
+      );
       return Response.json({ ok: true, taskId, programStatus, leaderNode: getProcessId() });
     }
 
-    // GET /api/machines/events?after=<id> — streamable mesh events (like `rex events`)
-    if (request.method === "GET" && url.pathname.endsWith("/events")) {
-      const after = Number(url.searchParams.get("after") ?? "0");
-      const events = this.state.storage.sql
-        .exec(`SELECT id, kind, task_id, label, payload_json, created_at FROM mesh_events WHERE id > ? ORDER BY id ASC LIMIT 100`, after)
+    // POST /api/machines/telemetry — OTel span/log ingestion with recursive credential redaction
+    if (request.method === "POST" && url.pathname.endsWith("/telemetry")) {
+      const raw = await request.json().catch(() => null);
+      let span: typeof TelemetrySpanInput.Type;
+      try {
+        span = Schema.decodeUnknownSync(TelemetrySpanInput)(raw);
+      } catch {
+        return Response.json({ error: "Invalid telemetry span payload (name is required)" }, { status: 400 });
+      }
+      this.emitEvent(
+        `otel.${span.name}`,
+        span.taskId ?? null,
+        span.label ?? null,
+        {
+          traceId: span.traceId ?? null,
+          spanId: span.spanId ?? null,
+          durationMs: span.durationMs ?? null,
+          attributes: span.attributes ?? {},
+        },
+        {
+          source: span.source ?? "otel",
+          level: span.level ?? "info",
+        },
+      );
+      return Response.json({ ok: true, leaderNode: getProcessId() });
+    }
+
+    // GET /api/machines/errors?context=5 — d3k-style error evidence with preceding context events
+    if (request.method === "GET" && url.pathname.endsWith("/errors")) {
+      const contextSize = Math.max(0, Math.min(20, Number(url.searchParams.get("context") ?? "5")));
+      const all = this.state.storage.sql
+        .exec(`SELECT id, source, level, kind, task_id, label, payload_json, created_at FROM mesh_events ORDER BY id ASC`)
         .toArray()
         .map((e) => ({
           id: Number(e.id),
+          source: String(e.source),
+          level: String(e.level),
           kind: String(e.kind),
           taskId: e.task_id ? String(e.task_id) : null,
           label: e.label ? String(e.label) : null,
           payload: JSON.parse(String(e.payload_json)),
           createdAt: String(e.created_at),
         }));
-      return Response.json({ events, leaderNode: getProcessId() });
+
+      const errors = [];
+      for (let i = 0; i < all.length; i++) {
+        if (all[i]!.level === "error") {
+          errors.push({
+            error: all[i],
+            context: all.slice(Math.max(0, i - contextSize), i),
+          });
+        }
+      }
+      const cursor = all.length > 0 ? all[all.length - 1]!.id : 0;
+      return Response.json({ cursor, count: errors.length, errors, leaderNode: getProcessId() });
+    }
+
+    // GET /api/machines/events?after=<cursor>&source=...&level=... — filtered cursor timeline
+    if (request.method === "GET" && url.pathname.endsWith("/events")) {
+      const after = Number(url.searchParams.get("after") ?? "0");
+      const source = url.searchParams.get("source");
+      const level = url.searchParams.get("level");
+      const rows = this.state.storage.sql
+        .exec(`SELECT id, source, level, kind, task_id, label, payload_json, created_at FROM mesh_events WHERE id > ? ORDER BY id ASC LIMIT 200`, after)
+        .toArray()
+        .map((e) => ({
+          id: Number(e.id),
+          source: String(e.source),
+          level: String(e.level),
+          kind: String(e.kind),
+          taskId: e.task_id ? String(e.task_id) : null,
+          label: e.label ? String(e.label) : null,
+          payload: JSON.parse(String(e.payload_json)),
+          createdAt: String(e.created_at),
+        }));
+      const nextCursor = rows.length > 0 ? rows[rows.length - 1]!.id : after;
+      const filtered = rows.filter(
+        (e) => (!source || e.source === source) && (!level || e.level === level),
+      );
+      return Response.json({ cursor: nextCursor, events: filtered, leaderNode: getProcessId() });
     }
 
     // GET /api/machines/tasks/:ref — inspect task state by ID or label
@@ -988,6 +1072,32 @@ export default {
       }
 
       const threadId = payload.threadId ?? payload.threadTs ?? "default";
+
+      // Direct Chat -> Machine dispatch: `/run [@machine] <command>`
+      let dispatched: Record<string, unknown> | null = null;
+      const text = (payload.text ?? "").trim();
+      if (text.startsWith("/run ")) {
+        const rest = text.slice(5).trim();
+        const match = /^@([a-zA-Z0-9_-]+)\s+(.+)$/.exec(rest);
+        const targetMachine = match ? `@${match[1]}` : undefined;
+        const command = match ? match[2]! : rest;
+        const meshId = ctx.exports.MachineRegistryDO.idFromName("global-mesh");
+        const dispatchRes = await ctx.exports.MachineRegistryDO.get(meshId).fetch(
+          new Request(new URL("/api/machines/dispatch", url.origin).toString(), {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-entry-node": getProcessId() },
+            body: JSON.stringify({
+              label: `thread-${threadId}`,
+              targetMachine,
+              command,
+            }),
+          }),
+        );
+        if (dispatchRes.ok) {
+          dispatched = (await dispatchRes.json()) as Record<string, unknown>;
+        }
+      }
+
       const doId = ctx.exports.TeleportAgentDO.idFromName(`${platform}:${threadId}`);
       const rewritten = new Request(new URL(`/api/threads/${encodeURIComponent(threadId)}/messages`, url.origin).toString(), {
         method: "POST",
@@ -1000,7 +1110,10 @@ export default {
         },
         body: JSON.stringify(payload),
       });
-      return ctx.exports.TeleportAgentDO.get(doId).fetch(rewritten);
+      const doRes = await ctx.exports.TeleportAgentDO.get(doId).fetch(rewritten);
+      if (!dispatched) return doRes;
+      const bodyJson = (await doRes.json()) as Record<string, unknown>;
+      return Response.json({ ...bodyJson, dispatched });
     }
 
     // Bearer token check for all authenticated /api/* routes when NOMADIC_TOKEN is configured

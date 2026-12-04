@@ -61,41 +61,32 @@ const program = Effect.gen(function* () {
 - [Bun](https://bun.sh) 1.4+ (or Node.js 24+)
 - Docker (for the local 3-node cluster)
 
-### 1. Install and deploy a local 3-node cluster
+### 1. Inner-loop dev & automated tests (no Docker required)
 
 ```sh
 bun install
+bun test         # 8 end-to-end tests: auth, /run dispatch, OTel errors, CLI verbs, AES-GCM vault
+bun run dev      # Builds Worker, starts workerd + local machine executor in one command
+```
+
+### 2. Full 3-node distributed cluster (Docker + RustFS)
+
+```sh
 bun run deploy:yes
+bun run verify:immortal    # Immortal chat thread + files-sdk artifact handoff across laptop stop
+bun run verify:mesh        # Multi-machine registration, GPU tag routing, and offline fallback
+bun run destroy
 ```
 
-Alchemy provisions a private `10.77.0.0/24` Docker network, a RustFS S3-compatible bucket (`s3://cluster/nomadic`), and 3 `workerd` nodes (`workerd-1` as `laptop`, `workerd-2` and `workerd-3` as `cloud` standbys).
-
-### 2. Run end-to-end verifications
+### 3. CLI (`effect/cli`)
 
 ```sh
-# Immortal chat thread + files-sdk artifact handoff across laptop stop
-bun run verify:immortal
-
-# Multi-machine registration, GPU tag routing, and offline fallback
-bun run verify:mesh
-```
-
-### 3. Use the CLI (`effect/cli`)
-
-```sh
-bun run relay                                                    # HTTP + WS failover relay on :8780
-bun run join -- --name macbook --tags macos,repo --allow-exec    # Join this machine as an executor
 bun run nomadic -- run --label tests --machine @macbook "pnpm test"
 bun run nomadic -- wait tests
 bun run nomadic -- capture tests
 bun run nomadic -- send tests "rerun failing spec"
-bun run nomadic -- events
-```
-
-### 4. Tear down
-
-```sh
-bun run destroy
+bun run nomadic -- events --source server
+bun run nomadic -- errors --context 5 --json
 ```
 
 ---

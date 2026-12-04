@@ -45,12 +45,21 @@ Send a follow-up message into a running session's inbox:
 bun run nomadic -- send tests "rerun only api/sync"
 ```
 
-### `nomadic events [--follow]`
+### `nomadic events [--source <src>] [--level <lvl>] [--follow]`
 
-Print or tail mesh lifecycle events (`working`, `waiting_on_you`, `done`, `failed`, `task.input_sent`):
+Print or tail filtered timeline events (`working`, `waiting_on_you`, `done`, `failed`, `task.input_sent`, `otel.*`):
 
 ```sh
+bun run nomadic -- events --source server --level error
 bun run nomadic -- events --follow
+```
+
+### `nomadic errors [--context 5] [--json]`
+
+Inspect error events along with their preceding timeline context (`dev3000`/`d3k`-style), with sensitive fields automatically redacted:
+
+```sh
+bun run nomadic -- errors --context 5 --json
 ```
 
 ### `nomadic vault <set|get>`
@@ -64,6 +73,7 @@ NOMADIC_VAULT_KEY=my-passphrase bun run nomadic -- vault get personal github_tok
 
 ## Machine Sidecar & Node Launchers
 
+- **`bun run dev [-- --allow-exec]`** — Single-command local dev loop: builds the Worker, starts local `workerd`, and joins this machine as an executor in one process.
 - **`bun run join -- --name <name> [--tags a,b] [--pair <code>] [--allow-exec]`** — Registers this computer in `MachineRegistryDO`, heartbeats, polls assigned tasks, and streams stdout/stderr chunks.
 - **`bun run up`** — Auto-detects `tailscale ip -4` (`100.64.x.x`) and starts a native `workerd` cluster node on port `7000` backed by `WORKERD_CLUSTER_BUCKET`.
 - **`bun run relay`** — Starts the local HTTP + WebSocket failover relay on `:8780`.

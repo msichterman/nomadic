@@ -17,7 +17,10 @@
 - [worker/src/services/BlobStore.ts](worker/src/services/BlobStore.ts) — Native `files-sdk/effect` `Files` Layer
 - [worker/src/services/ChatState.ts](worker/src/services/ChatState.ts) — Durable Object SQLite `StateAdapter` for `chat` SDK
 - [worker/src/services/Auth.ts](worker/src/services/Auth.ts) — Constant-time Bearer token and HMAC-SHA256 webhook verification
+- [worker/src/services/Telemetry.ts](worker/src/services/Telemetry.ts) — OTel feedback loop & recursive credential redaction
 - [relay/connect-relay.ts](relay/connect-relay.ts) — HTTP + WebSocket failover relay
+- [scripts/nomadic-dev.ts](scripts/nomadic-dev.ts) — Single-command local dev runner (`bun run dev`)
 - [scripts/nomadic-cli.ts](scripts/nomadic-cli.ts) — `effect/cli` command tree
 - [scripts/nomadic-join.ts](scripts/nomadic-join.ts) — Local machine executor sidecar
 - [scripts/nomadic-up.ts](scripts/nomadic-up.ts) — Tailscale + R2/S3 native `workerd` launcher
+- [tests/nomadic.test.ts](tests/nomadic.test.ts) — Automated `bun test` suite covering real scenarios

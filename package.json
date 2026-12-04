@@ -16,6 +16,8 @@
   },
   "scripts": {
     "build:worker": "esbuild worker/src/index.ts --bundle --format=esm --target=es2022 --outfile=worker/dist/worker.js",
+    "dev": "bun run scripts/nomadic-dev.ts",
+    "test": "bun test",
     "deploy": "bun run build:worker && alchemy deploy",
     "deploy:yes": "bun run build:worker && alchemy deploy --yes",
     "deploy:k8s": "TARGET=kubernetes alchemy deploy",
