@@ -18,6 +18,7 @@
   "scripts": {
     "build:worker": "bun build worker/src/index.ts --target=browser --format=esm --outfile=worker/dist/worker.js",
     "demo": "bun run examples/always-on-workspace.ts",
+    "demo:tunnel": "bun run examples/always-on-workspace.ts --tunnel",
     "dev": "bun run scripts/nomadic-dev.ts",
     "test": "bun test",
     "deploy": "bun run build:worker && alchemy deploy",

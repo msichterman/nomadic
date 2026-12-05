@@ -86,7 +86,8 @@ See [examples/README.md](examples/README.md) for full details:
 
 ```sh
 # Always-On Workspace UI (real laptop -> cloud failover, files-sdk notes, live /run @macbook)
-bun run demo
+bun run demo          # Local + LAN/Tailscale QR code
+bun run demo:tunnel   # Public HTTPS tunnel + paired QR code (works over cellular, no Wi-Fi or Tailscale)
 
 # Agent mesh & immortal thread CLI workflows (requires `bun run dev`)
 NOMADIC_HUB=http://localhost:8787 bun run examples/close-lid-pr-reviewer.ts

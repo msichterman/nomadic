@@ -13,8 +13,8 @@ Runs the real Nomadic stack locally with a single command (no Docker required):
 - Serves an interactive browser workspace on `http://localhost:8790` (and prints a scannable QR code for your phone on the same Wi-Fi or Tailscale network) with Always-On Notes, Immortal Agent Chat + `/run @macbook`, live OTel telemetry, and a **"Put Laptop to Sleep"** toggle that kills the real laptop `workerd` process and fails over to the cloud standby node without losing your notes or thread history
 
 ```sh
-bun run demo
-# Open http://localhost:8790
+bun run demo          # Local + same Wi-Fi/Tailscale QR code on http://localhost:8790
+bun run demo:tunnel   # Public HTTPS Cloudflare Quick Tunnel + paired QR code (works over 5G/LTE, no Wi-Fi or Tailscale needed)
 ```
 
 ---

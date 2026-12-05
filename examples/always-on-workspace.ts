@@ -14,9 +14,11 @@
  */
 
 import { spawn, type Subprocess } from "bun";
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import { resolve } from "node:path";
 import QRCode from "qrcode";
+import { timingSafeEqual } from "../worker/src/services/Auth";
 
 function detectPhoneUrl(port: number): { url: string; kind: "custom" | "tailscale" | "lan" | "local" } {
   if (process.env.DEMO_PUBLIC_URL) {
@@ -52,15 +54,63 @@ const RELAY_PORT = Number(process.env.DEMO_RELAY_PORT ?? "8787");
 const LAPTOP_PORT = Number(process.env.DEMO_LAPTOP_PORT ?? "8788");
 const CLOUD_PORT = Number(process.env.DEMO_CLOUD_PORT ?? "8789");
 const UI_PORT = Number(process.env.DEMO_UI_PORT ?? "8790");
+const USE_TUNNEL = process.argv.includes("--tunnel") || process.env.DEMO_TUNNEL === "1";
 
 const RELAY_URL = `http://127.0.0.1:${RELAY_PORT}`;
 const WORKERD_BIN = resolve(ROOT, "node_modules/.bin/workerd");
+const PAIR_TOKEN = randomBytes(24).toString("hex");
+const SESSION_TOKEN = randomBytes(24).toString("hex");
 
 let activeTier: "laptop" | "cloud" = "laptop";
 let workerdProc: Subprocess | null = null;
 let relayProc: Subprocess | null = null;
 let sidecarProc: Subprocess | null = null;
+let tunnelProc: Subprocess | null = null;
 let switching = false;
+
+async function startCloudflaredTunnel(localPort: number): Promise<string> {
+  const proc = spawn(["cloudflared", "tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${localPort}`], {
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  tunnelProc = proc;
+  const reader = proc.stderr.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value);
+    const match = buf.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+    if (match) {
+      // Drain remaining stderr in background so the pipe never blocks
+      void (async () => {
+        try {
+          while (!(await reader.read()).done) {}
+        } catch {}
+      })();
+      return match[0];
+    }
+  }
+  throw new Error("Timed out waiting for cloudflared tunnel URL. Ensure `cloudflared` is installed.");
+}
+
+function getCookie(request: Request, name: string): string | null {
+  const raw = request.headers.get("cookie") ?? "";
+  for (const part of raw.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return rest.join("=");
+  }
+  return null;
+}
+
+function isLocalDirectRequest(request: Request, remoteAddress: string | undefined): boolean {
+  if (request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for")) {
+    return false;
+  }
+  return !remoteAddress || remoteAddress === "127.0.0.1" || remoteAddress === "::1" || remoteAddress === "::ffff:127.0.0.1";
+}
 
 async function waitForHttp(url: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -421,7 +471,7 @@ const UI_HTML = `<!doctype html>
   <div class="modal-backdrop" id="qrModal">
     <div class="modal">
       <h3>Connect from your phone</h3>
-      <p>Scan with your camera on the same Wi-Fi or Tailscale network.</p>
+      <p id="qrDesc">Scan with your camera on the same Wi-Fi or Tailscale network.</p>
       <div class="qr-box" id="qrBox">Loading QR...</div>
       <div class="qr-url" id="qrUrl"></div>
       <button id="qrCloseBtn" class="ghost" type="button">Close</button>
@@ -578,6 +628,7 @@ const UI_HTML = `<!doctype html>
     const qrModal = document.getElementById('qrModal');
     const qrBox = document.getElementById('qrBox');
     const qrUrl = document.getElementById('qrUrl');
+    const qrDesc = document.getElementById('qrDesc');
     const qrCloseBtn = document.getElementById('qrCloseBtn');
 
     qrBtn.addEventListener('click', async () => {
@@ -587,6 +638,9 @@ const UI_HTML = `<!doctype html>
         const data = await r.json();
         qrBox.innerHTML = data.svg;
         qrUrl.textContent = data.url;
+        if (data.kind === 'tunnel') {
+          qrDesc.textContent = 'Scan from anywhere (5G / LTE / any network). Includes a secure pairing token.';
+        }
       }
     });
     qrCloseBtn.addEventListener('click', () => qrModal.classList.remove('open'));
@@ -660,16 +714,47 @@ async function main() {
     { cwd: ROOT, stdout: "ignore", stderr: "pipe" },
   );
 
-  // 6. Serve Workspace UI + Control Plane (bound to 0.0.0.0 so phones on Wi-Fi/Tailscale can connect)
-  const phoneEndpoint = detectPhoneUrl(UI_PORT);
+  // 6. Serve Workspace UI + Control Plane (0.0.0.0 for LAN/Tailscale, or public HTTPS tunnel with --tunnel)
+  let phoneEndpoint: { url: string; kind: "tunnel" | "custom" | "tailscale" | "lan" | "local" } = detectPhoneUrl(UI_PORT);
+  if (USE_TUNNEL) {
+    console.log("Starting Cloudflare Quick Tunnel (no Wi-Fi or Tailscale needed)...");
+    const tunnelBase = await startCloudflaredTunnel(UI_PORT);
+    phoneEndpoint = { url: `${tunnelBase}/?pair=${PAIR_TOKEN}`, kind: "tunnel" };
+  }
   const qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 1 });
   const qrTerminal = await QRCode.toString(phoneEndpoint.url, { type: "terminal", small: true });
 
   const server = Bun.serve({
     port: UI_PORT,
-    hostname: "0.0.0.0",
-    async fetch(request) {
+    hostname: USE_TUNNEL ? "127.0.0.1" : "0.0.0.0",
+    async fetch(request, srv) {
       const url = new URL(request.url);
+
+      // In --tunnel mode, require either localhost or a paired session cookie
+      if (USE_TUNNEL) {
+        const remote = srv.requestIP(request)?.address;
+        const pairParam = url.searchParams.get("pair");
+        if (pairParam && timingSafeEqual(pairParam, PAIR_TOKEN)) {
+          const isHttps = request.headers.get("x-forwarded-proto") === "https";
+          return new Response(null, {
+            status: 302,
+            headers: {
+              location: "/",
+              "set-cookie": `nomadic_session=${SESSION_TOKEN}; Path=/; HttpOnly; SameSite=Lax${isHttps ? "; Secure" : ""}`,
+            },
+          });
+        }
+        const cookie = getCookie(request, "nomadic_session");
+        const authorized =
+          isLocalDirectRequest(request, remote) ||
+          (cookie !== null && timingSafeEqual(cookie, SESSION_TOKEN));
+        if (!authorized) {
+          return new Response("Unauthorized: scan the QR code from your Nomadic terminal to pair this device.", {
+            status: 401,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+          });
+        }
+      }
 
       if (url.pathname === "/" && (request.method === "GET" || request.method === "HEAD")) {
         return new Response(request.method === "HEAD" ? null : UI_HTML, {
@@ -767,6 +852,7 @@ async function main() {
 
   const cleanup = async () => {
     server.stop(true);
+    try { tunnelProc?.kill("SIGTERM"); } catch {}
     try { sidecarProc?.kill("SIGTERM"); } catch {}
     try { relayProc?.kill("SIGTERM"); } catch {}
     await stopWorkerd();
@@ -783,13 +869,18 @@ async function main() {
   console.log(`  Active:  laptop (http://127.0.0.1:${LAPTOP_PORT}) -> cloud failover (http://127.0.0.1:${CLOUD_PORT})`);
   console.log(`  Sidecar: @macbook (--allow-exec)`);
   console.log("");
-  console.log("Scan from your phone (same Wi-Fi or Tailscale):");
+  console.log(
+    USE_TUNNEL
+      ? "Scan from your phone from ANY network (5G/LTE, no Wi-Fi or Tailscale needed):"
+      : "Scan from your phone (same Wi-Fi or Tailscale; use `bun run demo:tunnel` for cellular/any network):",
+  );
   console.log(qrTerminal);
   console.log("Press Ctrl+C to stop.");
 }
 
 main().catch(async (err) => {
   console.error(err);
+  try { tunnelProc?.kill("SIGTERM"); } catch {}
   try { sidecarProc?.kill("SIGTERM"); } catch {}
   try { relayProc?.kill("SIGTERM"); } catch {}
   await stopWorkerd();
