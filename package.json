@@ -17,6 +17,8 @@
   },
   "scripts": {
     "build:worker": "esbuild worker/src/index.ts --bundle --format=esm --target=es2022 --outfile=worker/dist/worker.js",
+    "example:notes": "esbuild examples/notes-app/src/index.ts --bundle --format=esm --target=es2022 --outfile=examples/notes-app/dist/worker.js && workerd serve --experimental ./examples/notes-app -s http=localhost:8791",
+    "example:todo": "esbuild examples/todo-app/src/index.ts --bundle --format=esm --target=es2022 --outfile=examples/todo-app/dist/worker.js && workerd serve --experimental ./examples/todo-app -s http=localhost:8790",
     "dev": "bun run scripts/nomadic-dev.ts",
     "test": "bun test",
     "deploy": "bun run build:worker && alchemy deploy",

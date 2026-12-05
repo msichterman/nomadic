@@ -85,6 +85,11 @@ bun run dev      # Builds Worker, starts workerd + local machine executor in one
 See [examples/README.md](examples/README.md) for full details:
 
 ```sh
+# Interactive browser apps (SQLite Durable Objects + live WebSocket sync)
+bun run example:notes   # Always-On Collaborative Notes on http://localhost:8791
+bun run example:todo    # Real-Time Collaborative Todo Board on http://localhost:8790
+
+# Agent mesh & immortal thread workflows (requires `bun run dev`)
 NOMADIC_HUB=http://localhost:8787 bun run examples/close-lid-pr-reviewer.ts
 NOMADIC_HUB=http://localhost:8787 bun run examples/self-healing-test-runner.ts
 NOMADIC_HUB=http://localhost:8787 bun run examples/zero-trust-secret-handoff.ts

@@ -7,6 +7,7 @@
 - [README](README.md): Overview, Effect Layer composition, quickstart, and Alchemy cloud targets
 - [Guarantees and limitations](docs/guarantees.md): Consistency model, ~20s lease failover, network security, and when not to use Nomadic
 - [CLI and Vault reference](docs/cli.md): `nomadic` (`run`, `wait`, `capture`, `send`, `events`, `vault`), `join`, `up`, and `relay`
+- [Examples](examples/README.md): Always-On Notes (`examples/notes-app`), Live Todo Board (`examples/todo-app`), and Effect v4 agent workflows
 
 ## Core source files
 
