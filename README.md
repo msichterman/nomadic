@@ -85,9 +85,9 @@ bun run dev      # Builds Worker, starts workerd + local machine executor in one
 See [examples/README.md](examples/README.md) for full details:
 
 ```sh
-NOMADIC_HUB=http://localhost:8787 bun run examples/immortal-slack-thread.ts
-NOMADIC_HUB=http://localhost:8787 bun run examples/multi-machine-ci.ts
-NOMADIC_HUB=http://localhost:8787 bun run examples/encrypted-vault-sync.ts
+NOMADIC_HUB=http://localhost:8787 bun run examples/close-lid-pr-reviewer.ts
+NOMADIC_HUB=http://localhost:8787 bun run examples/self-healing-test-runner.ts
+NOMADIC_HUB=http://localhost:8787 bun run examples/zero-trust-secret-handoff.ts
 ```
 
 ### 3. Full 3-node distributed cluster (Docker + RustFS)
