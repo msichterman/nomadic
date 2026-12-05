@@ -54,12 +54,49 @@ const RELAY_PORT = Number(process.env.DEMO_RELAY_PORT ?? "8787");
 const LAPTOP_PORT = Number(process.env.DEMO_LAPTOP_PORT ?? "8788");
 const CLOUD_PORT = Number(process.env.DEMO_CLOUD_PORT ?? "8789");
 const UI_PORT = Number(process.env.DEMO_UI_PORT ?? "8790");
-const USE_TUNNEL = process.argv.includes("--tunnel") || process.env.DEMO_TUNNEL === "1";
+const NO_TUNNEL = process.argv.includes("--no-tunnel") || process.env.DEMO_NO_TUNNEL === "1";
+const USE_TUNNEL = !NO_TUNNEL && Bun.which("cloudflared") !== null;
 
 const RELAY_URL = `http://127.0.0.1:${RELAY_PORT}`;
 const WORKERD_BIN = resolve(ROOT, "node_modules/.bin/workerd");
-const PAIR_TOKEN = randomBytes(24).toString("hex");
-const SESSION_TOKEN = randomBytes(24).toString("hex");
+const PAIR_TOKEN = randomBytes(12).toString("base64url");
+const SESSION_TOKEN = randomBytes(24).toString("base64url");
+
+/**
+ * Render a high-contrast black-on-white terminal QR code with a 2-module white
+ * quiet zone so phone cameras lock onto it reliably in dark or light terminals.
+ */
+function renderTerminalQr(text: string): string {
+  const qr = QRCode.create(text, { errorCorrectionLevel: "L" });
+  const size = qr.modules.size;
+  const data = qr.modules.data;
+  const margin = 2;
+  const total = size + margin * 2;
+  const isDark = (x: number, y: number): boolean => {
+    const mx = x - margin;
+    const my = y - margin;
+    if (mx < 0 || my < 0 || mx >= size || my >= size) return false;
+    return Boolean(data[my * size + mx]);
+  };
+
+  // Foreground black (30) on bright white background (107)
+  const RESET = "\x1b[0m";
+  const BW = "\x1b[30;107m";
+  const lines: string[] = [];
+  for (let y = 0; y < total; y += 2) {
+    let line = BW;
+    for (let x = 0; x < total; x++) {
+      const top = isDark(x, y);
+      const bot = y + 1 < total ? isDark(x, y + 1) : false;
+      if (top && bot) line += "█";
+      else if (top && !bot) line += "▀";
+      else if (!top && bot) line += "▄";
+      else line += " ";
+    }
+    lines.push(line + RESET);
+  }
+  return lines.join("\n");
+}
 
 let activeTier: "laptop" | "cloud" = "laptop";
 let workerdProc: Subprocess | null = null;
@@ -714,15 +751,15 @@ async function main() {
     { cwd: ROOT, stdout: "ignore", stderr: "pipe" },
   );
 
-  // 6. Serve Workspace UI + Control Plane (0.0.0.0 for LAN/Tailscale, or public HTTPS tunnel with --tunnel)
+  // 6. Serve Workspace UI + Control Plane (public HTTPS tunnel by default when cloudflared is installed)
   let phoneEndpoint: { url: string; kind: "tunnel" | "custom" | "tailscale" | "lan" | "local" } = detectPhoneUrl(UI_PORT);
   if (USE_TUNNEL) {
     console.log("Starting Cloudflare Quick Tunnel (no Wi-Fi or Tailscale needed)...");
     const tunnelBase = await startCloudflaredTunnel(UI_PORT);
-    phoneEndpoint = { url: `${tunnelBase}/?pair=${PAIR_TOKEN}`, kind: "tunnel" };
+    phoneEndpoint = { url: `${tunnelBase}/?p=${PAIR_TOKEN}`, kind: "tunnel" };
   }
-  const qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 1 });
-  const qrTerminal = await QRCode.toString(phoneEndpoint.url, { type: "terminal", small: true });
+  const qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 2, errorCorrectionLevel: "L" });
+  const qrTerminal = renderTerminalQr(phoneEndpoint.url);
 
   const server = Bun.serve({
     port: UI_PORT,
@@ -730,10 +767,10 @@ async function main() {
     async fetch(request, srv) {
       const url = new URL(request.url);
 
-      // In --tunnel mode, require either localhost or a paired session cookie
+      // In tunnel mode, require either localhost or a paired session cookie
       if (USE_TUNNEL) {
         const remote = srv.requestIP(request)?.address;
-        const pairParam = url.searchParams.get("pair");
+        const pairParam = url.searchParams.get("p") ?? url.searchParams.get("pair");
         if (pairParam && timingSafeEqual(pairParam, PAIR_TOKEN)) {
           const isHttps = request.headers.get("x-forwarded-proto") === "https";
           return new Response(null, {
@@ -872,7 +909,7 @@ async function main() {
   console.log(
     USE_TUNNEL
       ? "Scan from your phone from ANY network (5G/LTE, no Wi-Fi or Tailscale needed):"
-      : "Scan from your phone (same Wi-Fi or Tailscale; use `bun run demo:tunnel` for cellular/any network):",
+      : "Scan from your phone (same Wi-Fi or Tailscale; install cloudflared for automatic HTTPS tunnel):",
   );
   console.log(qrTerminal);
   console.log("Press Ctrl+C to stop.");
