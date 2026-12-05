@@ -141,29 +141,62 @@ async function startCloudflaredTunnel(localPort: number): Promise<string> {
   return tunnelUrl;
 }
 
+async function runAsync(cmd: string[]): Promise<{ exitCode: number; stdout: string }> {
+  const proc = spawn(cmd, { stdout: "pipe", stderr: "ignore" });
+  const stdout = await new Response(proc.stdout).text();
+  const exitCode = await proc.exited;
+  return { exitCode, stdout };
+}
+
 async function waitForPublicTunnel(tunnelBase: string, timeoutMs = 25_000): Promise<void> {
   const host = new URL(tunnelBase).host;
   const deadline = Date.now() + timeoutMs;
 
-  // 1. Wait for Cloudflare authoritative DNS (1.1.1.1) BEFORE calling fetch()
-  //    so we never poison the local OS DNS negative cache with NXDOMAIN.
+  // 1. Wait for both Cloudflare (1.1.1.1) and Google (8.8.8.8) DNS BEFORE probing HTTPS
+  //    so phones on any carrier/Wi-Fi resolve immediately and we never poison macOS NXDOMAIN cache.
+  let edgeIp: string | null = null;
   if (Bun.which("dig")) {
     while (Date.now() < deadline) {
-      const ans = Bun.spawnSync(["dig", "+short", "@1.1.1.1", "A", host]).stdout.toString().trim();
-      if (ans) break;
+      const [cf, gg] = await Promise.all([
+        runAsync(["dig", "+short", "@1.1.1.1", "A", host]),
+        runAsync(["dig", "+short", "@8.8.8.8", "A", host]),
+      ]);
+      const cfIp = cf.stdout.trim().split(/\s+/).find((s) => /^\d+\.\d+\.\d+\.\d+$/.test(s));
+      const ggIp = gg.stdout.trim().split(/\s+/).find((s) => /^\d+\.\d+\.\d+\.\d+$/.test(s));
+      if (cfIp && ggIp) {
+        edgeIp = cfIp;
+        break;
+      }
       await Bun.sleep(500);
     }
   } else {
-    await Bun.sleep(2500);
+    await Bun.sleep(3000);
   }
 
-  // 2. Verify the public HTTPS endpoint actually reaches our local Bun.serve
-  while (Date.now() < deadline) {
-    try {
-      const r = await fetch(`${tunnelBase}/_tunnel_ready`);
-      if (r.ok) return;
-    } catch {}
-    await Bun.sleep(500);
+  // 2. Verify real end-to-end TLS + Cloudflare edge -> cloudflared -> local Bun.serve
+  //    Must be async (never spawnSync!) so Bun.serve stays responsive to answer /_tunnel_ready.
+  if (edgeIp && Bun.which("curl")) {
+    while (Date.now() < deadline) {
+      const res = await runAsync([
+        "curl",
+        "-fsS",
+        "--max-time",
+        "4",
+        "--resolve",
+        `${host}:443:${edgeIp}`,
+        `${tunnelBase}/_tunnel_ready`,
+      ]);
+      if (res.exitCode === 0 && res.stdout.trim() === "ok") return;
+      await Bun.sleep(500);
+    }
+  } else {
+    while (Date.now() < deadline) {
+      try {
+        const r = await fetch(`${tunnelBase}/_tunnel_ready`);
+        if (r.ok) return;
+      } catch {}
+      await Bun.sleep(500);
+    }
   }
   throw new Error(`Tunnel ${tunnelBase} did not become publicly reachable in time.`);
 }
@@ -932,10 +965,19 @@ async function main() {
 
   if (USE_TUNNEL) {
     console.log("Starting Cloudflare Quick Tunnel and waiting for public DNS/HTTPS readiness...");
-    const tunnelBase = await startCloudflaredTunnel(UI_PORT);
-    await waitForPublicTunnel(tunnelBase);
-    phoneEndpoint = { url: `${tunnelBase}/?p=${PAIR_TOKEN}`, kind: "tunnel" };
-    qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 2, errorCorrectionLevel: "L" });
+    try {
+      const tunnelBase = await startCloudflaredTunnel(UI_PORT).catch(async () => {
+        await Bun.sleep(1500);
+        return startCloudflaredTunnel(UI_PORT);
+      });
+      await waitForPublicTunnel(tunnelBase);
+      phoneEndpoint = { url: `${tunnelBase}/?p=${PAIR_TOKEN}`, kind: "tunnel" };
+      qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 2, errorCorrectionLevel: "L" });
+    } catch (err) {
+      console.warn(`Tunnel unavailable (${String(err)}), falling back to ${phoneEndpoint.url}`);
+      try { tunnelProc?.kill("SIGTERM"); } catch {}
+      tunnelProc = null;
+    }
   }
   const qrTerminal = renderTerminalQr(phoneEndpoint.url);
 
