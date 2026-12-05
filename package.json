@@ -1,6 +1,7 @@
 {
   "name": "nomadic",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "description": "Cloud-agnostic Durable Objects, immortal chat threads, and multi-machine agent mesh built on Effect, workerd, and Alchemy.",
   "type": "module",
   "bin": {

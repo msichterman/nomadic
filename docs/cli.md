@@ -73,7 +73,7 @@ NOMADIC_VAULT_KEY=my-passphrase bun run nomadic -- vault get personal github_tok
 
 ## Machine Sidecar & Node Launchers
 
-- **`bun run dev [-- --allow-exec]`** — Single-command local dev loop: builds the Worker, starts local `workerd`, and joins this machine as an executor in one process.
-- **`bun run join -- --name <name> [--tags a,b] [--pair <code>] [--allow-exec]`** — Registers this computer in `MachineRegistryDO`, heartbeats, polls assigned tasks, and streams stdout/stderr chunks.
-- **`bun run up`** — Auto-detects `tailscale ip -4` (`100.64.x.x`) and starts a native `workerd` cluster node on port `7000` backed by `WORKERD_CLUSTER_BUCKET`.
-- **`bun run relay`** — Starts the local HTTP + WebSocket failover relay on `:8780`.
+- **`bun run dev [-- --allow-exec]`**: Single-command local dev loop: builds the Worker, starts local `workerd`, and joins this machine as an executor in one process.
+- **`bun run join -- --name <name> [--tags a,b] [--pair <code>] [--allow-exec]`**: Registers this computer in `MachineRegistryDO`, heartbeats, polls assigned tasks, and streams stdout/stderr chunks.
+- **`bun run up`**: Auto-detects `tailscale ip -4` (`100.64.x.x`) and starts a native `workerd` cluster node on port `7000` backed by `WORKERD_CLUSTER_BUCKET`.
+- **`bun run relay`**: Starts the local HTTP + WebSocket failover relay on `:8780`.

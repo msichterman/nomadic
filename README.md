@@ -1,23 +1,34 @@
-# Nomadic
+<p align="center">
+  <img src="assets/logo.svg" alt="Nomadic logo" width="380" />
+</p>
 
-Headless, Effect-native runtime and multi-cloud stack for **cloud-agnostic Durable Objects**, **immortal chat threads**, and a **multi-machine agent mesh** built on [Effect](https://effect.website), [workerd](https://workerd.dev/), and [Alchemy](https://alchemy.run/).
+<p align="center">
+  <strong>Headless, Effect-native runtime and multi-cloud stack for cloud-agnostic Durable Objects, immortal chat threads, and a multi-machine agent mesh.</strong>
+</p>
 
-Nomadic runs SQLite-backed Durable Objects on your local machine while it is online and fails over automatically to standby nodes in any cloud (Docker, Kubernetes, AWS, Cloudflare R2) through a shared object store bucket with conditional writes.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  <a href="https://effect.website"><img src="https://img.shields.io/badge/Effect-v4-black.svg" alt="Effect v4" /></a>
+  <a href="https://workerd.dev"><img src="https://img.shields.io/badge/runtime-workerd-orange.svg" alt="workerd" /></a>
+  <a href="https://alchemy.run"><img src="https://img.shields.io/badge/IaC-Alchemy-6366f1.svg" alt="Alchemy" /></a>
+</p>
 
 ---
+
+Nomadic runs SQLite-backed Durable Objects on your local machine while it is online and fails over automatically to standby nodes in any cloud (Docker, Kubernetes, AWS, Cloudflare R2) through a shared object store bucket with conditional writes.
 
 ## Core Primitives
 
 Nomadic exports two Durable Objects ([worker/src/index.ts](worker/src/index.ts)) composed from native Effect v4 services:
 
-1. **`TeleportAgentDO`** — An immortal thread actor mapping any `chat` SDK platform thread (`slack`, `discord`, `whatsapp`, `teams`) 1:1 to a SQLite Durable Object.
-   - Implements `chat` SDK's `StateAdapter` directly on DO SQLite ([worker/src/services/ChatState.ts](worker/src/services/ChatState.ts)) — no Redis or Postgres required.
+1. **`TeleportAgentDO`**: An immortal thread actor mapping any `chat` SDK platform thread (`slack`, `discord`, `whatsapp`, `teams`) 1:1 to a SQLite Durable Object.
+   - Implements `chat` SDK's `StateAdapter` directly on DO SQLite ([worker/src/services/ChatState.ts](worker/src/services/ChatState.ts)) with no Redis or Postgres required.
    - Runs model inference through native `effect/ai` `LanguageModel` ([worker/src/services/AgentModel.ts](worker/src/services/AgentModel.ts)), switching providers by execution tier (`laptop` vs `cloud`).
    - Stores and retrieves thread artifacts through native `files-sdk/effect` (`Files.layer`) over `workerd`'s cluster-replicated `ARTIFACTS` R2 binding ([worker/src/services/BlobStore.ts](worker/src/services/BlobStore.ts)).
-2. **`MachineRegistryDO`** — A multi-machine presence, pairing, and task-dispatch registry across any computers in your mesh (laptop, GPU workstation, cloud standby).
-   - Supports one-time pairing codes (`POST /api/machines/pair`), capability-tag routing (`requiredTag`), targeted dispatch (`@macbook`), automatic fallback to `always-on` / `cloud` nodes, live stdout chunk streaming, and Rex-style program status (`working` | `waiting_on_you` | `done` | `failed`).
-
----
+   - Supports direct `/run [@machine] <command>` dispatch from chat webhooks straight into `MachineRegistryDO`.
+2. **`MachineRegistryDO`**: A multi-machine presence, pairing, telemetry, and task-dispatch registry across any computers in your mesh (laptop, GPU workstation, cloud standby).
+   - One-time pairing codes (`POST /api/machines/pair`), capability-tag routing (`requiredTag`), targeted dispatch (`@macbook`), and automatic fallback to `always-on` or `cloud` nodes.
+   - Live stdout chunk streaming, Rex-style program status (`working`, `waiting_on_you`, `done`, `failed`), and `dev3000`-style cursor timelines with redacted OTel error context.
 
 ## Effect Layer Composition
 
@@ -46,30 +57,40 @@ const runtimeLayer = Layer.mergeAll(
 
 const program = Effect.gen(function* () {
   const files = yield* Files;
-  const reply = yield* LanguageModel.generateText({ prompt: [{ role: "user", content: "Summarize trace" }] });
+  const reply = yield* LanguageModel.generateText({
+    prompt: [{ role: "user", content: "Summarize trace" }],
+  });
   yield* files.upload("artifacts/slack:C01/summary.txt", reply.text);
   return reply.text;
 }).pipe(Effect.provide(runtimeLayer));
 ```
-
----
 
 ## Quickstart
 
 ### Prerequisites
 
 - [Bun](https://bun.sh) 1.4+ (or Node.js 24+)
-- Docker (for the local 3-node cluster)
+- Docker (only needed for the local 3-node distributed cluster)
 
-### 1. Inner-loop dev & automated tests (no Docker required)
+### 1. Inner-loop dev and automated tests (no Docker required)
 
 ```sh
 bun install
-bun test         # 8 end-to-end tests: auth, /run dispatch, OTel errors, CLI verbs, AES-GCM vault
+bun test         # 10 end-to-end tests: auth, /run dispatch, OTel errors, live sidecar, relay, vault
 bun run dev      # Builds Worker, starts workerd + local machine executor in one command
 ```
 
-### 2. Full 3-node distributed cluster (Docker + RustFS)
+### 2. Runnable examples
+
+See [examples/README.md](examples/README.md) for full details:
+
+```sh
+NOMADIC_HUB=http://localhost:8787 bun run examples/immortal-slack-thread.ts
+NOMADIC_HUB=http://localhost:8787 bun run examples/multi-machine-ci.ts
+NOMADIC_HUB=http://localhost:8787 bun run examples/encrypted-vault-sync.ts
+```
+
+### 3. Full 3-node distributed cluster (Docker + RustFS)
 
 ```sh
 bun run deploy:yes
@@ -78,7 +99,7 @@ bun run verify:mesh        # Multi-machine registration, GPU tag routing, and of
 bun run destroy
 ```
 
-### 3. CLI (`effect/cli`)
+### 4. CLI (`effect/cli`)
 
 ```sh
 bun run nomadic -- run --label tests --machine @macbook "pnpm test"
@@ -88,8 +109,6 @@ bun run nomadic -- send tests "rerun failing spec"
 bun run nomadic -- events --source server
 bun run nomadic -- errors --context 5 --json
 ```
-
----
 
 ## Cloud Targets (Alchemy)
 
@@ -104,14 +123,13 @@ Select the target cloud with `TARGET`:
 
 To connect physical machines directly over Tailscale (`100.64.x.x:7000`) and a shared R2/S3 bucket, run `bun run up`.
 
----
-
 ## Documentation
 
-- [docs/guarantees.md](docs/guarantees.md) — Consistency guarantees, failover timing, security model, and limitations
-- [docs/cli.md](docs/cli.md) — Full CLI, executor, and AES-256-GCM per-account login vault reference
-- [llms.txt](llms.txt) — Machine-readable index for coding agents
+- [examples/README.md](examples/README.md): Runnable Effect v4 example applications
+- [docs/guarantees.md](docs/guarantees.md): Consistency guarantees, failover timing, security model, and limitations
+- [docs/cli.md](docs/cli.md): Full CLI, executor, and AES-256-GCM per-account login vault reference
+- [llms.txt](llms.txt): Machine-readable index for coding agents
 
 ## License
 
-Apache-2.0
+Licensed under the [Apache License 2.0](LICENSE).
