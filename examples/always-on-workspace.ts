@@ -14,7 +14,38 @@
  */
 
 import { spawn, type Subprocess } from "bun";
+import os from "node:os";
 import { resolve } from "node:path";
+import QRCode from "qrcode";
+
+function detectPhoneUrl(port: number): { url: string; kind: "custom" | "tailscale" | "lan" | "local" } {
+  if (process.env.DEMO_PUBLIC_URL) {
+    return { url: process.env.DEMO_PUBLIC_URL, kind: "custom" };
+  }
+  const ifaces = os.networkInterfaces();
+  let tailscaleIp: string | null = null;
+  let preferredLanIp: string | null = null;
+  let fallbackIp: string | null = null;
+
+  for (const [name, list] of Object.entries(ifaces)) {
+    for (const addr of list ?? []) {
+      if (addr.family !== "IPv4" || addr.internal) continue;
+      const parts = addr.address.split(".").map(Number);
+      if (parts[0] === 100 && parts[1]! >= 64 && parts[1]! <= 127) {
+        tailscaleIp = addr.address;
+      } else if (/^(en|eth|wlan|wl)/i.test(name) && !preferredLanIp) {
+        preferredLanIp = addr.address;
+      } else if (!/^(bridge|docker|veth|utun|lo)/i.test(name) && !fallbackIp) {
+        fallbackIp = addr.address;
+      }
+    }
+  }
+
+  if (tailscaleIp) return { url: `http://${tailscaleIp}:${port}`, kind: "tailscale" };
+  if (preferredLanIp) return { url: `http://${preferredLanIp}:${port}`, kind: "lan" };
+  if (fallbackIp) return { url: `http://${fallbackIp}:${port}`, kind: "lan" };
+  return { url: `http://localhost:${port}`, kind: "local" };
+}
 
 const ROOT = resolve(import.meta.dir, "..");
 const RELAY_PORT = Number(process.env.DEMO_RELAY_PORT ?? "8787");
@@ -297,6 +328,43 @@ const UI_HTML = `<!doctype html>
     }
     .ev-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .ev-type { color: var(--purple); }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      max-width: 340px;
+      width: 100%;
+      text-align: center;
+    }
+    .modal h3 { margin: 0 0 6px; font-size: 15px; }
+    .modal p { margin: 0 0 14px; font-size: 12px; color: var(--muted); }
+    .qr-box {
+      background: #ffffff;
+      border-radius: 10px;
+      padding: 12px;
+      display: inline-block;
+      margin-bottom: 12px;
+    }
+    .qr-box svg { display: block; width: 210px; height: 210px; }
+    .qr-url {
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+      color: var(--accent);
+      word-break: break-all;
+      margin-bottom: 14px;
+    }
     @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -309,6 +377,7 @@ const UI_HTML = `<!doctype html>
       <span class="pill" id="meshPill">mesh: ...</span>
     </div>
     <div class="controls">
+      <button id="qrBtn" class="ghost" type="button">Connect Phone (QR)</button>
       <button id="toggleTierBtn" class="sleep" type="button">Put Laptop to Sleep</button>
     </div>
   </header>
@@ -348,6 +417,16 @@ const UI_HTML = `<!doctype html>
     </div>
     <div class="events" id="eventsList">Waiting for events...</div>
   </section>
+
+  <div class="modal-backdrop" id="qrModal">
+    <div class="modal">
+      <h3>Connect from your phone</h3>
+      <p>Scan with your camera on the same Wi-Fi or Tailscale network.</p>
+      <div class="qr-box" id="qrBox">Loading QR...</div>
+      <div class="qr-url" id="qrUrl"></div>
+      <button id="qrCloseBtn" class="ghost" type="button">Close</button>
+    </div>
+  </div>
 
   <script>
     const routePill = document.getElementById('routePill');
@@ -495,6 +574,26 @@ const UI_HTML = `<!doctype html>
       }
     });
 
+    const qrBtn = document.getElementById('qrBtn');
+    const qrModal = document.getElementById('qrModal');
+    const qrBox = document.getElementById('qrBox');
+    const qrUrl = document.getElementById('qrUrl');
+    const qrCloseBtn = document.getElementById('qrCloseBtn');
+
+    qrBtn.addEventListener('click', async () => {
+      qrModal.classList.add('open');
+      const r = await fetch('/api/workspace/qr');
+      if (r.ok) {
+        const data = await r.json();
+        qrBox.innerHTML = data.svg;
+        qrUrl.textContent = data.url;
+      }
+    });
+    qrCloseBtn.addEventListener('click', () => qrModal.classList.remove('open'));
+    qrModal.addEventListener('click', (e) => {
+      if (e.target === qrModal) qrModal.classList.remove('open');
+    });
+
     loadState();
     setInterval(loadState, 3000);
   </script>
@@ -561,16 +660,28 @@ async function main() {
     { cwd: ROOT, stdout: "ignore", stderr: "pipe" },
   );
 
-  // 6. Serve Workspace UI + Control Plane
+  // 6. Serve Workspace UI + Control Plane (bound to 0.0.0.0 so phones on Wi-Fi/Tailscale can connect)
+  const phoneEndpoint = detectPhoneUrl(UI_PORT);
+  const qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 1 });
+  const qrTerminal = await QRCode.toString(phoneEndpoint.url, { type: "terminal", small: true });
+
   const server = Bun.serve({
     port: UI_PORT,
-    hostname: "127.0.0.1",
+    hostname: "0.0.0.0",
     async fetch(request) {
       const url = new URL(request.url);
 
       if (url.pathname === "/" && (request.method === "GET" || request.method === "HEAD")) {
         return new Response(request.method === "HEAD" ? null : UI_HTML, {
           headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+
+      if (url.pathname === "/api/workspace/qr" && request.method === "GET") {
+        return Response.json({
+          url: phoneEndpoint.url,
+          kind: phoneEndpoint.kind,
+          svg: qrSvg,
         });
       }
 
@@ -665,10 +776,15 @@ async function main() {
   process.on("SIGTERM", cleanup);
 
   console.log("");
-  console.log(`Nomadic Always-On Workspace ready at http://localhost:${UI_PORT}`);
+  console.log(`Nomadic Always-On Workspace ready:`);
+  console.log(`  Local:   http://localhost:${UI_PORT}`);
+  console.log(`  Phone:   ${phoneEndpoint.url} (${phoneEndpoint.kind})`);
   console.log(`  Relay:   ${RELAY_URL}`);
   console.log(`  Active:  laptop (http://127.0.0.1:${LAPTOP_PORT}) -> cloud failover (http://127.0.0.1:${CLOUD_PORT})`);
   console.log(`  Sidecar: @macbook (--allow-exec)`);
+  console.log("");
+  console.log("Scan from your phone (same Wi-Fi or Tailscale):");
+  console.log(qrTerminal);
   console.log("Press Ctrl+C to stop.");
 }
 

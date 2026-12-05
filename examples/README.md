@@ -10,7 +10,7 @@ Runs the real Nomadic stack locally with a single command (no Docker required):
 - Runs the real `workerd` runtime (`TeleportAgentDO`, `MachineRegistryDO`, `files-sdk`)
 - Routes through `relay/connect-relay.ts` (`laptop` -> `cloud` failover)
 - Connects `scripts/nomadic-join.ts` (`@macbook --allow-exec`) for live `/run` execution
-- Serves an interactive browser workspace on `http://localhost:8790` with Always-On Notes, Immortal Agent Chat + `/run @macbook`, live OTel telemetry, and a **"Put Laptop to Sleep"** toggle that kills the real laptop `workerd` process and fails over to the cloud standby node without losing your notes or thread history
+- Serves an interactive browser workspace on `http://localhost:8790` (and prints a scannable QR code for your phone on the same Wi-Fi or Tailscale network) with Always-On Notes, Immortal Agent Chat + `/run @macbook`, live OTel telemetry, and a **"Put Laptop to Sleep"** toggle that kills the real laptop `workerd` process and fails over to the cloud standby node without losing your notes or thread history
 
 ```sh
 bun run demo
