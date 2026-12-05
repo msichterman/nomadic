@@ -114,25 +114,59 @@ async function startCloudflaredTunnel(localPort: number): Promise<string> {
   const reader = proc.stderr.getReader();
   const dec = new TextDecoder();
   let buf = "";
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
+  let tunnelUrl: string | null = null;
+  let registered = false;
+  const deadline = Date.now() + 25_000;
+  while (Date.now() < deadline && !(tunnelUrl && registered)) {
     const { value, done } = await reader.read();
     if (done) break;
     buf += dec.decode(value);
-    const match = buf.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-    if (match) {
-      // Drain remaining stderr in background so the pipe never blocks
-      void (async () => {
-        try {
-          while (!(await reader.read()).done) {}
-        } catch {}
-      })();
-      return match[0];
+    if (!tunnelUrl) {
+      const match = buf.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+      if (match) tunnelUrl = match[0];
+    }
+    if (buf.includes("Registered tunnel connection")) {
+      registered = true;
     }
   }
-  throw new Error("Timed out waiting for cloudflared tunnel URL. Ensure `cloudflared` is installed.");
+  if (!tunnelUrl) {
+    throw new Error("Timed out waiting for cloudflared tunnel URL. Ensure `cloudflared` is installed.");
+  }
+  // Drain remaining stderr in background so the pipe never blocks
+  void (async () => {
+    try {
+      while (!(await reader.read()).done) {}
+    } catch {}
+  })();
+  return tunnelUrl;
 }
 
+async function waitForPublicTunnel(tunnelBase: string, timeoutMs = 25_000): Promise<void> {
+  const host = new URL(tunnelBase).host;
+  const deadline = Date.now() + timeoutMs;
+
+  // 1. Wait for Cloudflare authoritative DNS (1.1.1.1) BEFORE calling fetch()
+  //    so we never poison the local OS DNS negative cache with NXDOMAIN.
+  if (Bun.which("dig")) {
+    while (Date.now() < deadline) {
+      const ans = Bun.spawnSync(["dig", "+short", "@1.1.1.1", "A", host]).stdout.toString().trim();
+      if (ans) break;
+      await Bun.sleep(500);
+    }
+  } else {
+    await Bun.sleep(2500);
+  }
+
+  // 2. Verify the public HTTPS endpoint actually reaches our local Bun.serve
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${tunnelBase}/_tunnel_ready`);
+      if (r.ok) return;
+    } catch {}
+    await Bun.sleep(500);
+  }
+  throw new Error(`Tunnel ${tunnelBase} did not become publicly reachable in time.`);
+}
 function getCookie(request: Request, name: string): string | null {
   const raw = request.headers.get("cookie") ?? "";
   for (const part of raw.split(";")) {
@@ -751,21 +785,19 @@ async function main() {
     { cwd: ROOT, stdout: "ignore", stderr: "pipe" },
   );
 
-  // 6. Serve Workspace UI + Control Plane (public HTTPS tunnel by default when cloudflared is installed)
+  // 6. Start Workspace UI + Control Plane FIRST so the origin is listening before cloudflared connects
   let phoneEndpoint: { url: string; kind: "tunnel" | "custom" | "tailscale" | "lan" | "local" } = detectPhoneUrl(UI_PORT);
-  if (USE_TUNNEL) {
-    console.log("Starting Cloudflare Quick Tunnel (no Wi-Fi or Tailscale needed)...");
-    const tunnelBase = await startCloudflaredTunnel(UI_PORT);
-    phoneEndpoint = { url: `${tunnelBase}/?p=${PAIR_TOKEN}`, kind: "tunnel" };
-  }
-  const qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 2, errorCorrectionLevel: "L" });
-  const qrTerminal = renderTerminalQr(phoneEndpoint.url);
+  let qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 2, errorCorrectionLevel: "L" });
 
   const server = Bun.serve({
     port: UI_PORT,
     hostname: USE_TUNNEL ? "127.0.0.1" : "0.0.0.0",
     async fetch(request, srv) {
       const url = new URL(request.url);
+
+      if (url.pathname === "/_tunnel_ready") {
+        return new Response("ok", { status: 200 });
+      }
 
       // In tunnel mode, require either localhost or a paired session cookie
       if (USE_TUNNEL) {
@@ -897,6 +929,15 @@ async function main() {
   };
   process.on("SIGINT", cleanup);
   process.on("SIGTERM", cleanup);
+
+  if (USE_TUNNEL) {
+    console.log("Starting Cloudflare Quick Tunnel and waiting for public DNS/HTTPS readiness...");
+    const tunnelBase = await startCloudflaredTunnel(UI_PORT);
+    await waitForPublicTunnel(tunnelBase);
+    phoneEndpoint = { url: `${tunnelBase}/?p=${PAIR_TOKEN}`, kind: "tunnel" };
+    qrSvg = await QRCode.toString(phoneEndpoint.url, { type: "svg", margin: 2, errorCorrectionLevel: "L" });
+  }
+  const qrTerminal = renderTerminalQr(phoneEndpoint.url);
 
   console.log("");
   console.log(`Nomadic Always-On Workspace ready:`);
