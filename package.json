@@ -16,9 +16,8 @@
     "./services/ChatState": "./worker/src/services/ChatState.ts"
   },
   "scripts": {
-    "build:worker": "esbuild worker/src/index.ts --bundle --format=esm --target=es2022 --outfile=worker/dist/worker.js",
-    "example:notes": "esbuild examples/notes-app/src/index.ts --bundle --format=esm --target=es2022 --outfile=examples/notes-app/dist/worker.js && workerd serve --experimental ./examples/notes-app -s http=localhost:8791",
-    "example:todo": "esbuild examples/todo-app/src/index.ts --bundle --format=esm --target=es2022 --outfile=examples/todo-app/dist/worker.js && workerd serve --experimental ./examples/todo-app -s http=localhost:8790",
+    "build:worker": "bun build worker/src/index.ts --target=browser --format=esm --outfile=worker/dist/worker.js",
+    "demo": "bun run examples/always-on-workspace.ts",
     "dev": "bun run scripts/nomadic-dev.ts",
     "test": "bun test",
     "deploy": "bun run build:worker && alchemy deploy",
@@ -38,7 +37,6 @@
   "devDependencies": {
     "@types/bun": "latest",
     "@types/node": "^26.6.11",
-    "esbuild": "^0.28.2",
     "typescript": "^7.0.2",
     "workerd": "^1.20261202.1"
   },

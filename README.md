@@ -80,16 +80,15 @@ bun test         # 10 end-to-end tests: auth, /run dispatch, OTel errors, live s
 bun run dev      # Builds Worker, starts workerd + local machine executor in one command
 ```
 
-### 2. Runnable examples
+### 2. Interactive demo and runnable examples
 
 See [examples/README.md](examples/README.md) for full details:
 
 ```sh
-# Interactive browser apps (SQLite Durable Objects + live WebSocket sync)
-bun run example:notes   # Always-On Collaborative Notes on http://localhost:8791
-bun run example:todo    # Real-Time Collaborative Todo Board on http://localhost:8790
+# Always-On Workspace UI (real laptop -> cloud failover, files-sdk notes, live /run @macbook)
+bun run demo
 
-# Agent mesh & immortal thread workflows (requires `bun run dev`)
+# Agent mesh & immortal thread CLI workflows (requires `bun run dev`)
 NOMADIC_HUB=http://localhost:8787 bun run examples/close-lid-pr-reviewer.ts
 NOMADIC_HUB=http://localhost:8787 bun run examples/self-healing-test-runner.ts
 NOMADIC_HUB=http://localhost:8787 bun run examples/zero-trust-secret-handoff.ts
